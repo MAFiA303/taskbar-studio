@@ -103,6 +103,7 @@ namespace TaskbarStudio
         private readonly WindowSplit windowSplit = new WindowSplit();
         private readonly WindowProcedure procedure;
         private readonly uint taskbarCreated = RegisterWindowMessage("TaskbarCreated");
+        private readonly uint shellMessage = RegisterWindowMessage("SHELLHOOK");
         private Win32SyncContext syncContext;
         private IntPtr window;
         private IntPtr icon;
@@ -179,6 +180,7 @@ namespace TaskbarStudio
             try
             {
                 SetTrayIcon(true);
+                if (shellMessage != 0) RegisterShellHookWindow(window);
                 controller.Start(window);
                 windowSplit.SetShortcuts(window, controller.SplitEnabled);
                 if (!minimized) OpenSettings();
@@ -194,6 +196,7 @@ namespace TaskbarStudio
             finally
             {
                 KillTimer(window, new UIntPtr(StartupTrimTimerId));
+                if (shellMessage != 0) DeregisterShellHookWindow(window);
                 try { controller.Dispose(); }
                 finally
                 {
@@ -219,6 +222,14 @@ namespace TaskbarStudio
         {
             try
             {
+                if (shellMessage != 0 && message == shellMessage)
+                {
+                    const int created = 1, activated = 4, rudeActivated = 0x8004;
+                    long action = wParam.ToInt64();
+                    if (action == created || action == activated || action == rudeActivated)
+                        controller.OnShellWindowShown(lParam);
+                    return IntPtr.Zero;
+                }
                 if (message == taskbarCreated && window != IntPtr.Zero)
                 {
                     SetTrayIcon(true);
@@ -504,6 +515,8 @@ namespace TaskbarStudio
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr DefWindowProc(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll")] private static extern bool DestroyWindow(IntPtr window);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern uint RegisterWindowMessage(string name);
+        [DllImport("user32.dll")] private static extern bool RegisterShellHookWindow(IntPtr window);
+        [DllImport("user32.dll")] private static extern bool DeregisterShellHookWindow(IntPtr window);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int MessageBox(IntPtr window, string text, string title, uint flags);
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)] private static extern bool Shell_NotifyIcon(uint message, ref NotifyIconData data);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetMessage(out NativeMsg msg, IntPtr window, uint min, uint max);

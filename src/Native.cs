@@ -430,16 +430,30 @@ namespace TaskbarStudio
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
 
+        private const int CaptionColor = 35; // DWMWA_CAPTION_COLOR
+
+        internal static int ReadCaptionColor(IntPtr window)
+        {
+            int color;
+            // Some Windows builds only support setting this attribute.
+            return DwmGetWindowAttribute(window, CaptionColor, out color, sizeof(int)) >= 0
+                ? color : -1; // DWMWA_COLOR_DEFAULT
+        }
+
+        internal static bool TrySetCaptionColor(IntPtr window, int color)
+        {
+            return DwmSetWindowAttribute(window, CaptionColor, ref color, sizeof(int)) >= 0;
+        }
+
         internal static void EnableDarkCaption(IntPtr window)
         {
             const int useImmersiveDarkMode = 20;
-            const int captionColor = 35;
             const int textColor = 36;
             int enabled = 1;
             int caption = 0x0D0A0B;
             int text = 0xF2EEF2;
             DwmSetWindowAttribute(window, useImmersiveDarkMode, ref enabled, sizeof(int));
-            DwmSetWindowAttribute(window, captionColor, ref caption, sizeof(int));
+            TrySetCaptionColor(window, caption);
             DwmSetWindowAttribute(window, textColor, ref text, sizeof(int));
         }
 

@@ -454,6 +454,8 @@ namespace TaskbarStudio
             compactTimer.IsEnabled = Compact;
             if (Compact) RefreshCompact();
             RefreshBackdrop(true);
+            // Give existing folders an early pass once the recovery helper has started.
+            if (ThemeFileExplorer) backdropTimer.IntervalMs = 200;
             overlayTimer.IsEnabled = OverlayTaskbar;
             if (OverlayTaskbar) RefreshOverlay();
         }
@@ -464,7 +466,10 @@ namespace TaskbarStudio
             {
                 case CompactTimerId: RefreshCompact(); break;
                 case RevealTimerId: WatchReveal(); break;
-                case BackdropTimerId: RefreshBackdrop(false); break;
+                case BackdropTimerId:
+                    backdropTimer.IntervalMs = 1500;
+                    RefreshBackdrop(false);
+                    break;
                 case SaveTimerId: SavePendingSettings(); break;
                 case OverlayTimerId: RefreshOverlay(); break;
                 case StartVisibilityTimerId: if (ThemeStartMenu) backdrop.CheckStartVisibility(); break;
@@ -675,6 +680,11 @@ namespace TaskbarStudio
         {
             OnThemeChanged();
             if (ThemeStartMenu) backdrop.RequestStartRefresh();
+        }
+
+        internal void OnShellWindowShown(IntPtr window)
+        {
+            if (ThemeFileExplorer && !ExplorerHighContrast) backdrop.OnShellWindowShown(window);
         }
 
         internal void OnTaskbarCreated()

@@ -30,10 +30,11 @@ namespace TaskbarStudio
                 TestPalette();
                 TestTrayMenu(args.Length == 0 ? null : args[0]);
                 TestCompactPreservedAfterExternalReset();
+                TestExplorerCaption();
                 TestPublication();
                 TestSettings();
                 TestShellControls(args.Length == 0 ? null : args[0]);
-                Console.WriteLine("Managed palette, black tray menu, backdrop publication, settings migration and 5-tab WPF shell tests passed.");
+                Console.WriteLine("Managed palette, black tray menu, Explorer caption, backdrop publication, settings migration and 5-tab WPF shell tests passed.");
                 return 0;
             }
             catch (Exception error)
@@ -54,6 +55,50 @@ namespace TaskbarStudio
 
         [DllImport("user32.dll")]
         private static extern bool DestroyWindow(IntPtr hwnd);
+
+        private static void TestExplorerCaption()
+        {
+            const int purple = 0x421430, owner = 17;
+            Check(TaskbarBackdrop.ExplorerCaptionColor(unchecked((int)0xFF301442)) == purple
+                && TaskbarBackdrop.ExplorerCaptionColor(unchecked((int)0xFFB3154D)) == 0x4D15B3
+                && TaskbarBackdrop.ExplorerCaptionColor(unchecked((int)0xFF000000)) == 0,
+                "The Explorer caption must use its own RGB value in COLORREF order, including black.");
+
+            IntPtr window = CreateWindowExW(0x00000080, "STATIC", "", 0, 0, 0, 320, 100,
+                IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            Check(window != IntPtr.Zero, "A caption test window must be created.");
+            const string applied = "TaskbarStudio.BackdropRestore.CaptionApplied";
+            const string marker = "TaskbarStudio.BackdropRestore.CaptionOwner";
+            const string original = "TaskbarStudio.BackdropRestore.CaptionOriginal";
+            try
+            {
+                // Windows 11 can accept DWMWA_CAPTION_COLOR but reject readback.
+                if (!Native.TrySetCaptionColor(window, -1)) return;
+                TaskbarBackdrop.SetOwnedCaption(window, owner, purple);
+                Check(TaskbarBackdrop.OwnsCaption(window, owner) && !TaskbarBackdrop.OwnsCaption(window, owner + 1)
+                    && Native.GetProp(window, applied) == new IntPtr(purple + 1),
+                    "A changed caption needs an accurate color and recovery owner.");
+                IntPtr saved = Native.GetProp(window, original);
+                TaskbarBackdrop.SetOwnedCaption(window, owner, 0);
+                TaskbarBackdrop.SetOwnedCaption(window, owner + 1, 0x4D15B3);
+                Check(TaskbarBackdrop.RestoreCaption(window, owner + 1)
+                    && Native.GetProp(window, marker) == new IntPtr(owner)
+                    && Native.GetProp(window, original) == saved && Native.GetProp(window, applied) == new IntPtr(1),
+                    "Focus, color changes and foreign cleanup must preserve the first restore record.");
+                // Simulate Windows replacing the caption after a successful initial write.
+                Native.TrySetCaptionColor(window, -1);
+                TaskbarBackdrop.SetOwnedCaption(window, owner, purple);
+                Check(Native.GetProp(window, applied) == new IntPtr(purple + 1)
+                    && Native.GetProp(window, original) == saved, "The delayed pass must retain the original caption.");
+                Check(TaskbarBackdrop.RestoreCaption(window, owner)
+                    && !TaskbarBackdrop.OwnsCaption(window, owner) && !TaskbarBackdrop.OwnsCaption(window, 0)
+                    && Native.GetProp(window, marker) == IntPtr.Zero
+                    && Native.GetProp(window, original) == IntPtr.Zero && Native.GetProp(window, applied) == IntPtr.Zero
+                    && TaskbarBackdrop.RestoreCaption(window, owner),
+                    "Disabling glass and repeated cleanup must release the caption once.");
+            }
+            finally { DestroyWindow(window); }
+        }
 
         // Regression for reported bug (2026-12-13):
         // "when i chose those options, the mene no longer remember that it was compact"

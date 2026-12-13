@@ -68,6 +68,9 @@ namespace TaskbarStudio
         private const int WcaAccentPolicy = 19;
         private const int AccentEnableTransparentGradient = 2;
         private const string AccentOwner = "TaskbarStudio.BackdropRestore.AccentOwner";
+        private const string CaptionOwner = "TaskbarStudio.BackdropRestore.CaptionOwner";
+        private const string CaptionApplied = "TaskbarStudio.BackdropRestore.CaptionApplied";
+        private const string CaptionOriginal = "TaskbarStudio.BackdropRestore.CaptionOriginal";
         private const string RegionOwner = "TaskbarStudio.BackdropRestore.RegionOwner";
         private const string SurfaceOwner = "TaskbarStudio.BackdropRestore.SurfaceOwner";
         private static readonly string[] AccentFields = {
@@ -202,6 +205,8 @@ namespace TaskbarStudio
         // Check once at startup, then only after we may have changed a window.
         private bool taskbarRestorePending = true;
         private bool settingsRestorePending = true;
+        private int explorerCaption = -1;
+        private bool captionRestorePending;
 
         internal BackdropStatus Status { get; private set; }
         internal int TrackedFills { get; private set; }
@@ -282,6 +287,7 @@ namespace TaskbarStudio
             {
                 RestoreNativeTaskbar();
                 RestoreSettingsIfNeeded();
+                ReleaseExplorerCaptions();
                 Status = BackdropStatus.Inactive;
                 TrackedFills = 0;
                 return;
@@ -291,6 +297,7 @@ namespace TaskbarStudio
             {
                 RestoreNativeTaskbar();
                 RestoreSettingsIfNeeded();
+                ReleaseExplorerCaptions();
                 Status = BackdropStatus.Unavailable;
                 return;
             }
@@ -299,6 +306,7 @@ namespace TaskbarStudio
             {
                 RestoreNativeTaskbar();
                 RestoreSettingsIfNeeded();
+                ReleaseExplorerCaptions();
                 Status = BackdropStatus.Connecting;
                 return;
             }
@@ -306,6 +314,7 @@ namespace TaskbarStudio
             if (WriteSettings(enabled, mode, transparency, hideBorder, tintRgb, shell, shutdown: false, forceRefresh: forceRefresh))
                 SignalAllEvents();
 
+            RefreshExplorerCaptions(forceRefresh, true);
             long now = Clock.ElapsedMilliseconds;
             bool taskbarReady = TaskbarTapIsReady(explorerPid);
             if (enabled && transparency > 0 && taskbarReady && recovery.IsReady())
@@ -394,6 +403,7 @@ namespace TaskbarStudio
             if (WriteSettings(ReadInt(32) != 0, (BackdropMode)ReadInt(36), ReadInt(40),
                 ReadInt(44) != 0, ReadInt(48), shell, shutdown: false, forceRefresh: false))
                 SignalAllEvents();
+            RefreshExplorerCaptions(false, false);
             return true;
         }
 
@@ -452,6 +462,131 @@ namespace TaskbarStudio
             {
                 if (handle != IntPtr.Zero) SetEvent(handle);
             }
+        }
+
+        // The active tab strip and address bar take the system accent unless
+        // Explorer has its own DWM caption color. Match the published Explorer
+        // tint, including linked colors. COLORREF uses BGR, without alpha.
+        internal static int ExplorerCaptionColor(int argb)
+        {
+            return ((argb & 255) << 16) | (argb & 0xFF00) | ((argb >> 16) & 255);
+        }
+
+        private void RefreshExplorerCaptions(bool force, bool scan)
+        {
+            if (ReadInt(124) == 0)
+            {
+                ReleaseExplorerCaptions();
+                return;
+            }
+            int color = ExplorerCaptionColor(ReadInt(204));
+            if (!scan && color == explorerCaption) return;
+            explorerCaption = color;
+            if (!recovery.IsReady()) return;
+            captionRestorePending = true;
+
+            // Existing windows and a fallback for missed shell notifications.
+            IntPtr window = IntPtr.Zero;
+            while ((window = Native.FindWindowEx(IntPtr.Zero, window, "CabinetWClass", null)) != IntPtr.Zero)
+            {
+                if (!Native.IsWindowVisible(window)) continue;
+                if (!force && Native.GetProp(window, CaptionApplied) == new IntPtr(color + 1)
+                    && OwnsCaption(window, recovery.OwnerId)) continue;
+                ApplyExplorerCaption(window);
+            }
+        }
+
+        internal void OnShellWindowShown(IntPtr window)
+        {
+            if (disposed || explorerCaption < 0 || window == IntPtr.Zero) return;
+            if (Native.GetWindowClassName(window, pathScratch) != 13 || pathScratch.ToString() != "CabinetWClass") return;
+            if (!recovery.IsReady()) return;
+            captionRestorePending = true;
+            ApplyExplorerCaption(window);
+        }
+
+        private void ApplyExplorerCaption(IntPtr window)
+        {
+            uint pid;
+            Native.GetWindowThreadProcessId(window, out pid);
+            if (pid == 0 || (pid != currentExplorerPid && !ProcessImageMatches(pid, WindowsExplorer, true))) return;
+            bool first = Native.GetProp(window, CaptionOwner) == IntPtr.Zero;
+            SetOwnedCaption(window, recovery.OwnerId, explorerCaption);
+            if (first && OwnsCaption(window, recovery.OwnerId)) SettleExplorerCaption(window);
+        }
+
+        // Explorer can repaint its accent after the initial DWM call succeeds.
+        // Reassert only during startup, including after the first glass pass.
+        // Task.Delay resumes on the tray thread. Re-read the color each time.
+        private async void SettleExplorerCaption(IntPtr window)
+        {
+            foreach (int delay in new[] { 90, 230, 650 })
+            {
+                await Task.Delay(delay);
+                if (disposed || explorerCaption < 0 || !OwnsCaption(window, recovery.OwnerId)) return;
+                SetOwnedCaption(window, recovery.OwnerId, explorerCaption);
+            }
+        }
+
+        internal static bool OwnsCaption(IntPtr window, int owner)
+        {
+            return owner != 0 && Native.GetProp(window, CaptionOwner) == new IntPtr(owner);
+        }
+
+        internal static void SetOwnedCaption(IntPtr window, int owner, int color)
+        {
+            IntPtr marker = Native.GetProp(window, CaptionOwner);
+            if (marker != IntPtr.Zero && marker != new IntPtr(owner)) return;
+            if (marker == IntPtr.Zero)
+            {
+                // Store the original once so both normal exit and crash recovery
+                // can restore it. Encode black separately from a missing property.
+                int original = Native.ReadCaptionColor(window);
+                if (!Native.SetProp(window, CaptionOriginal, new IntPtr(1L + unchecked((uint)original)))) return;
+                if (!Native.SetProp(window, CaptionOwner, new IntPtr(owner)))
+                {
+                    Native.RemoveProp(window, CaptionOriginal);
+                    return;
+                }
+            }
+            if (Native.TrySetCaptionColor(window, color))
+                Native.SetProp(window, CaptionApplied, new IntPtr(color + 1));
+            else if (marker == IntPtr.Zero)
+                ForgetCaption(window);
+            else
+                Native.RemoveProp(window, CaptionApplied); // Retry on the next normal scan.
+        }
+
+        private static void ForgetCaption(IntPtr window)
+        {
+            Native.RemoveProp(window, CaptionApplied);
+            Native.RemoveProp(window, CaptionOriginal);
+            Native.RemoveProp(window, CaptionOwner);
+        }
+
+        internal static bool RestoreCaption(IntPtr window, int owner)
+        {
+            if (!OwnsCaption(window, owner)) return true;
+            IntPtr saved = Native.GetProp(window, CaptionOriginal);
+            if (!Native.TrySetCaptionColor(window, unchecked((int)(saved.ToInt64() - 1)))) return false;
+            ForgetCaption(window);
+            return true;
+        }
+
+        private static bool RestoreExplorerCaptions(int owner)
+        {
+            bool restored = true;
+            IntPtr window = IntPtr.Zero;
+            while ((window = Native.FindWindowEx(IntPtr.Zero, window, "CabinetWClass", null)) != IntPtr.Zero)
+                if (!RestoreCaption(window, owner)) restored = false;
+            return restored;
+        }
+
+        private void ReleaseExplorerCaptions()
+        {
+            explorerCaption = -1;
+            if (captionRestorePending && RestoreExplorerCaptions(recovery.OwnerId))
+                captionRestorePending = false;
         }
 
         // With "Launch folder windows in a separate process", Explorer's folder
@@ -1394,7 +1529,8 @@ namespace TaskbarStudio
         internal static bool RestoreExternalChanges(int owner)
         {
             bool restoredTaskbar = RestoreTaskbarWindows(owner);
-            return RestoreSettingsApplicationFrames(owner) && restoredTaskbar;
+            bool restoredCaptions = RestoreExplorerCaptions(owner);
+            return RestoreSettingsApplicationFrames(owner) && restoredTaskbar && restoredCaptions;
         }
 
         private static List<IntPtr> EnumerateTaskbarWindows()
