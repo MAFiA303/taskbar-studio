@@ -10,8 +10,9 @@ use crate::tray_menu::{self, TrayMenuItem};
 use crate::win32::{
     create_icon_from_ico_bytes, current_exe_path, find_window, get_window_pid, trim_process_memory,
     try_get_pointer, utf16, CloseHandle, CreateMutexW, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyWindow, DispatchMessageW, GetLastError, GetMessageW, GetModuleHandleW,
-    KillTimer, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    DeregisterShellHookWindow, DestroyIcon, DestroyWindow, DispatchMessageW, GetLastError,
+    GetMessageW, GetModuleHandleW, KillTimer, LoadIconW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterShellHookWindow, RegisterWindowMessageW,
     ReleaseMutex, SendMessageTimeoutW, SetForegroundWindow, SetTimer, Shell_NotifyIconW,
     ShowWindowAsync, TranslateMessage, DWORD, HICON, HWND, LPARAM, LRESULT, MSG, NOTIFYICONDATAW,
     UINT, WNDCLASSEXW, WPARAM,
@@ -64,6 +65,7 @@ struct BackgroundStudio {
     controller: TaskbarController,
     window_split: WindowSplit,
     taskbar_created: u32,
+    shell_message: u32,
     window: HWND,
     icon: HICON,
     owns_icon: bool,
@@ -78,6 +80,7 @@ impl BackgroundStudio {
             controller: TaskbarController::new_default(),
             window_split: WindowSplit::new(),
             taskbar_created: unsafe { RegisterWindowMessageW(tc.as_ptr()) },
+            shell_message: unsafe { RegisterWindowMessageW(utf16("SHELLHOOK").as_ptr()) },
             window: null_mut(),
             icon: null_mut(),
             owns_icon: false,
@@ -269,6 +272,13 @@ impl BackgroundStudio {
     }
 
     unsafe fn handle_message(&mut self, handle: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if self.shell_message != 0 && msg == self.shell_message {
+            // HSHELL_WINDOWCREATED, HSHELL_WINDOWACTIVATED, HSHELL_RUDEAPPACTIVATED
+            if matches!(wp, 1 | 4 | 0x8004) {
+                self.controller.on_shell_window_shown(lp as HWND);
+            }
+            return 0;
+        }
         if msg == self.taskbar_created && !self.window.is_null() {
             self.set_tray_icon(true);
             self.controller.on_taskbar_created();
@@ -380,6 +390,9 @@ pub fn run(minimized: bool) -> i32 {
         };
         if !host.window.is_null() {
             host.set_tray_icon(true);
+            if host.shell_message != 0 && unsafe { RegisterShellHookWindow(host.window) } == 0 {
+                host.shell_message = 0;
+            }
             host.controller.start(host.window);
             host.window_split.set_shortcuts(host.window, host.controller.split_enabled);
             if !minimized { host.open_settings(None); }
@@ -394,6 +407,9 @@ pub fn run(minimized: bool) -> i32 {
             }
 
             unsafe { KillTimer(host.window, STARTUP_TRIM_TIMER_ID); }
+            if host.shell_message != 0 {
+                unsafe { DeregisterShellHookWindow(host.window); }
+            }
             host.controller.dispose();
             host.window_split.set_shortcuts(host.window, false);
             host.set_tray_icon(false);

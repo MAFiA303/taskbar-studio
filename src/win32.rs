@@ -363,6 +363,8 @@ extern "system" {
     pub fn SendMessageTimeoutW(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM, flags: UINT, timeout: UINT, res: *mut usize) -> LRESULT;
     pub fn PostQuitMessage(code: i32);
     pub fn RegisterWindowMessageW(name: *const u16) -> UINT;
+    pub fn RegisterShellHookWindow(hwnd: HWND) -> BOOL;
+    pub fn DeregisterShellHookWindow(hwnd: HWND) -> BOOL;
     pub fn SetTimer(hwnd: HWND, id: usize, ms: UINT, cb: *const c_void) -> usize;
     pub fn KillTimer(hwnd: HWND, id: usize) -> BOOL;
     pub fn FindWindowW(cls: *const u16, title: *const u16) -> HWND;

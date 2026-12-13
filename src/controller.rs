@@ -437,6 +437,12 @@ impl TaskbarController {
         self.kick_compact_refresh();
     }
 
+    pub fn on_shell_window_shown(&mut self, hwnd: HWND) {
+        if self.theme_file_explorer && !self.explorer_high_contrast {
+            self.backdrop.on_shell_window_shown(hwnd);
+        }
+    }
+
     pub fn on_taskbar_created(&mut self) {
         if !self.overlay_taskbar { self.restore_auto_hide_after_overlay(); }
         restore_legacy_taskbar_opacity();

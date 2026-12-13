@@ -1527,6 +1527,11 @@ impl ExplorerStyle {
         (alpha << 24) | (channel(0) << 16) | (channel(8) << 8) | channel(16)
     }
 
+    fn caption_colorref(self) -> u32 {
+        // DWM takes an opaque COLORREF, independent of the pane's glass level.
+        (self.tint & 255) << 16 | (self.tint & 0xFF00) | (self.tint >> 16) & 255
+    }
+
     fn border_colorref(self) -> u32 {
         let a = self.border >> 24;
         if a == 0 { return 0xFFFFFFFE; } // DWMWA_COLOR_NONE
@@ -1547,8 +1552,12 @@ struct TrackedCabinet {
     style: ExplorerStyle,
     original_backdrop: u32,
     original_border: u32,
+    original_caption: u32,
     original_accent: AccentPolicy,
     extended: bool,
+    visible: bool,
+    refresh_at: u64,
+    final_refresh: bool,
 }
 
 struct ExplorerThemeManager {
@@ -1559,12 +1568,14 @@ struct ExplorerThemeManager {
     patched_comctl32: bool,
     saved_slots: [SavedIatSlot; 32],
     cabinets: [TrackedCabinet; 32],
+    next_refresh: u64,
     brushes_ready: bool,
     enum_windows: Option<EnumWindowsFn>,
     find_window_ex: Option<FindWindowExWFn>,
     get_wtpid: Option<GetWindowThreadProcessIdFn>,
     get_class_name: Option<GetClassNameWFn>,
     is_visible: Option<IsWindowVisibleFn>,
+    get_foreground: Option<unsafe extern "system" fn() -> *mut c_void>,
     redraw_window: Option<RedrawWindowFn>,
     get_wca: Option<SetWinCompAttrFn>,
     set_wca: Option<SetWinCompAttrFn>,
@@ -1607,6 +1618,7 @@ impl ExplorerThemeManager {
         self.get_wtpid = resolve_opt!(u32_m, "GetWindowThreadProcessId");
         self.get_class_name = resolve_opt!(u32_m, "GetClassNameW");
         self.is_visible = resolve_opt!(u32_m, "IsWindowVisible");
+        self.get_foreground = resolve_opt!(u32_m, "GetForegroundWindow");
         self.redraw_window = resolve_opt!(u32_m, "RedrawWindow");
         self.get_wca = resolve_opt!(u32_m, "GetWindowCompositionAttribute");
         self.set_wca = resolve_opt!(u32_m, "SetWindowCompositionAttribute");
@@ -1825,7 +1837,8 @@ impl ExplorerThemeManager {
         self.hooks_installed = false;
     }
 
-    unsafe fn sync_cabinets(&mut self, settings: BackdropSettings) -> u32 {
+    unsafe fn sync_cabinets(&mut self, settings: BackdropSettings, shell_wake: bool) -> u32 {
+        self.next_refresh = 0;
         if !settings.shell_explorer_enabled {
             if self.brushes_ready || self.hooks_installed { self.restore_all_cabinets(false); }
             return 0;
@@ -1891,23 +1904,38 @@ impl ExplorerThemeManager {
             count = ctx.count;
         }
 
+        let style = ExplorerStyle::from_settings(settings);
+        // Leave the taskbar-only process's normal GDI path alone.
+        if count != 0 {
+            if !self.update_brushes(style) { return 0; }
+            self.ensure_hooks();
+            EXPLORER_HOOK_ACTIVE.store(1, Ordering::Release);
+        }
+
+        let activated = if shell_wake {
+            self.get_foreground.map_or(null_mut(), |get| get())
+        } else {
+            null_mut()
+        };
+        self.sync_visible_cabinets(&list[..count], style, GetTickCount64(), activated)
+    }
+
+    unsafe fn sync_visible_cabinets(
+        &mut self, windows: &[*mut c_void], style: ExplorerStyle, now: u64, activated: *mut c_void,
+    ) -> u32 {
+        self.next_refresh = 0;
         for i in 0..self.cabinets.len() {
-            let window = self.cabinets[i];
-            if window.active && !self.is_current_cabinet(window.hwnd) {
-                self.cabinets[i].active = false;
+            let c = self.cabinets[i];
+            if c.active && !windows.contains(&c.hwnd) {
+                // Explorer can hide and reuse a frame. Keep its original attributes
+                // until the HWND is gone, but treat the next show as a fresh open.
+                self.cabinets[i].visible = false;
+                self.cabinets[i].active = self.is_current_cabinet(c.hwnd);
             }
         }
 
-        // A taskbar-only Explorer instance never paints folder backgrounds.
-        // Leave its normal GDI path alone until it actually owns a folder.
-        if count == 0 { return 0; }
-        let style = ExplorerStyle::from_settings(settings);
-        if !self.update_brushes(style) { return 0; }
-        self.ensure_hooks();
-        EXPLORER_HOOK_ACTIVE.store(1, Ordering::Release);
-
         let mut themed = 0;
-        for &hwnd in &list[..count] {
+        for &hwnd in windows {
             let existing = self.cabinets.iter().position(|c| c.active && c.hwnd == hwnd);
             let index = match existing.or_else(|| self.cabinets.iter().position(|c| !c.active)) {
                 Some(i) => i,
@@ -1918,13 +1946,31 @@ impl ExplorerThemeManager {
                 c.hwnd = hwnd;
                 c.original_backdrop = self.read_dwm(hwnd, 38, 2);
                 c.original_border = self.read_dwm(hwnd, 34, 0xFFFFFFFF);
+                c.original_caption = self.read_dwm(hwnd, 35, 0xFFFFFFFF);
                 c.original_accent = zeroed();
                 if let Some(get) = self.get_wca { Self::accent_policy(get, hwnd, &mut c.original_accent); }
                 c.extended = false;
             }
-            if !c.active || c.style != style {
-                self.apply_style_to_cabinet(&mut c, style);
+            // Explorer can replace the accent during first layout and the opening
+            // animation. Reapply only this frame, without resaving its originals.
+            let opening = !c.active || !c.visible;
+            let retry = c.refresh_at != 0 && now >= c.refresh_at;
+            if opening {
+                c.refresh_at = now + 140;
+                c.final_refresh = false;
+            } else if retry {
+                c.refresh_at = if c.final_refresh { 0 } else { c.refresh_at + 600 };
+                c.final_refresh = true;
+            }
+            if opening || retry || c.style != style {
+                self.apply_style_to_cabinet(&mut c, style, opening || retry);
                 self.cabinets[index] = c;
+            } else if hwnd == activated {
+                // Activation can restore the system title-bar accent. Leave the glass alone.
+                self.set_dwm(hwnd, 35, style.caption_colorref());
+            }
+            if c.refresh_at != 0 && (self.next_refresh == 0 || c.refresh_at < self.next_refresh) {
+                self.next_refresh = c.refresh_at;
             }
             themed += 1;
         }
@@ -1970,24 +2016,30 @@ impl ExplorerThemeManager {
         }
     }
 
-    unsafe fn apply_style_to_cabinet(&self, c: &mut TrackedCabinet, style: ExplorerStyle) {
+    unsafe fn apply_style_to_cabinet(&self, c: &mut TrackedCabinet, style: ExplorerStyle, refresh: bool) {
         let hwnd = c.hwnd;
-        let material_changed = !c.active || c.style.frosted != style.frosted;
-        let border_changed = !c.active || c.style.border_colorref() != style.border_colorref();
+        let material_changed = refresh || c.style.frosted != style.frosted;
+        let border_changed = refresh || c.style.border_colorref() != style.border_colorref();
         let frame_accent = self.set_wca.is_some();
         let pane_changed = !c.active || c.style.light != style.light
             || c.style.pane_pixel(frame_accent) != style.pane_pixel(frame_accent);
         if border_changed { self.set_dwm(hwnd, 34, style.border_colorref()); }
-        if !c.active {
+        if refresh || c.style.tint != style.tint {
+            self.set_dwm(hwnd, 35, style.caption_colorref());
+        }
+        // A full sheet also extends the *opaque caption color* across Explorer's
+        // navigation and status panes until focus changes. The accent policy
+        // already paints the client area, so preserve Explorer's own margins.
+        if refresh && !frame_accent {
             if let Some(extend) = self.dwm_extend {
                 let sheet = DwmMargins { left: -1, right: -1, top: -1, bottom: -1 };
-                c.extended = extend(hwnd, &sheet) >= 0;
+                c.extended |= extend(hwnd, &sheet) >= 0;
             }
         }
         if let Some(set) = self.set_wca {
             // The system acrylic backdrop supplies its own neutral tint. Turn
             // it off before setting our colored acrylic or flat glass.
-            if !c.active { self.set_dwm(hwnd, 38, 1); }
+            if refresh { self.set_dwm(hwnd, 38, 1); }
             let mut tint = AccentPolicy {
                 accent_state: if style.frosted { 4 } else { 2 },
                 accent_flags: 2, gradient_color: style.accent_abgr(), animation_id: 0
@@ -1998,6 +2050,7 @@ impl ExplorerThemeManager {
         }
         c.style = style;
         c.active = true;
+        c.visible = true;
         // A change to just the shade invalidates only the client background.
         if material_changed || border_changed || pane_changed {
             self.redraw_cabinet(hwnd, material_changed || border_changed);
@@ -2005,6 +2058,7 @@ impl ExplorerThemeManager {
     }
 
     unsafe fn restore_all_cabinets(&mut self, final_unload: bool) {
+        self.next_refresh = 0;
         if self.hooks_installed {
             self.unhook_all();
         }
@@ -2024,6 +2078,7 @@ impl ExplorerThemeManager {
             }
             self.set_dwm(c.hwnd, 38, c.original_backdrop);
             self.set_dwm(c.hwnd, 34, c.original_border);
+            self.set_dwm(c.hwnd, 35, c.original_caption);
             self.redraw_cabinet(c.hwnd, true);
         }
         if final_unload {
@@ -3665,6 +3720,7 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
 
         let is_start = (*engine).host_kind == HOST_START_MENU;
         let mut start_refresh = StartRefresh::default();
+        let mut shell_wake = false;
         let mut last_seq = 0u32;
         let mut last_settings = BackdropSettings::default_native();
         let mut host_proc: *mut c_void = null_mut();
@@ -3722,7 +3778,7 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
                     }
                     last_settings = settings;
                     if (*engine).is_real_explorer_exe && !(*engine).explorer_mgr.is_null() {
-                        let n_cab = (*(*engine).explorer_mgr).sync_cabinets(settings);
+                        let n_cab = (*(*engine).explorer_mgr).sync_cabinets(settings, shell_wake);
                         (*engine).publish_folders(n_cab);
                     }
                     last_seq = seq;
@@ -3732,6 +3788,12 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
                     if (*engine).locked_target_count() > 0 {
                         (*engine).write_host_state(TAP_STATE_APPLIED);
                     }
+                } else if (*engine).is_real_explorer_exe && last_settings.shell_explorer_enabled
+                    && !(*engine).explorer_mgr.is_null()
+                {
+                    // A new folder can wake us without changing the settings sequence.
+                    let count = (*(*engine).explorer_mgr).sync_cabinets(last_settings, shell_wake);
+                    (*engine).publish_folders(count);
                 }
             }
 
@@ -3772,7 +3834,14 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
                 1000
             };
 
-            let wait_ms = if is_start { start_refresh.wait(GetTickCount64(), wait_ms) } else { wait_ms };
+            let wait_ms = if is_start {
+                start_refresh.wait(GetTickCount64(), wait_ms)
+            } else if (*engine).is_real_explorer_exe && !(*engine).explorer_mgr.is_null() {
+                let next = (*(*engine).explorer_mgr).next_refresh;
+                if next == 0 { wait_ms } else { next.saturating_sub(GetTickCount64()).min(wait_ms as u64) as u32 }
+            } else {
+                wait_ms
+            };
             let wait = WaitForMultipleObjects(count, handles.as_ptr(), 0, wait_ms);
             if wait == WAIT_OBJECT_0 && !(*engine).stop_event.is_null() {
                 break;
@@ -3782,12 +3851,15 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
                 host_proc = null_mut();
                 break;
             }
+            shell_wake = wait != WAIT_TIMEOUT;
             if wait == WAIT_TIMEOUT {
                 if !(*engine).shared_view.is_null() {
                     let s = &*(*engine).shared_view;
 
                     // AppContainer crash auto-restore when OpenProcess(SYNCHRONIZE) isn't permitted
-                    if host_proc.is_null() && watched_host_pid != 0 {
+                    if host_proc.is_null() && watched_host_pid != 0
+                        && (!(*engine).is_real_explorer_exe || wait_ms >= 1000)
+                    {
                         let hb = s.host_heartbeat.load(Ordering::Acquire);
                         if hb != 0 {
                             if hb == last_heartbeat {
@@ -3803,11 +3875,6 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
                     }
 
                     let settings = (*engine).read_shared_settings();
-                    if (*engine).is_real_explorer_exe && !(*engine).explorer_mgr.is_null() {
-                        let n_cab = (*(*engine).explorer_mgr).sync_cabinets(settings);
-                        (*engine).publish_folders(n_cab);
-                    }
-
                     let seq = s.command_seq.load(Ordering::Acquire);
                     if !is_start && seq == last_seq
                         && (*engine).host_xaml_enabled(settings)

@@ -426,6 +426,67 @@ unsafe extern "system" fn cabinet_class(_: *mut c_void, name: *mut u16, capacity
 }
 
 #[test]
+fn explorer_first_open_recovers_after_windows_repaints_without_switching_apps() {
+    let mut frame = Frame::default();
+    let hwnd = core::ptr::addr_of_mut!(frame).cast();
+    let mut manager: ExplorerThemeManager = unsafe { zeroed() };
+    manager.dwm_set_attr = Some(set_attr);
+    manager.dwm_extend = Some(extend);
+    manager.redraw_window = Some(redraw);
+    manager.set_wca = Some(accent);
+    manager.get_wtpid = Some(own_pid);
+    manager.get_class_name = Some(cabinet_class);
+    let mut settings = BackdropSettings::default_native();
+    settings.explorer_tint_argb = 0xFF803010;
+    settings.explorer_transparency = 50;
+    let style = ExplorerStyle::from_settings(settings);
+
+    unsafe {
+        assert_eq!(manager.sync_visible_cabinets(&[hwnd], style, 1000, null_mut()), 1);
+        assert_eq!(frame.accent, [(4, 0xC005102B)]);
+
+        assert!(frame.margins.is_empty(), "the title bar covers the glass pane until Explorer loses focus");
+
+        // Explorer paints its system accent over the new frame during startup.
+        // No activation or settings change follows.
+        frame = Frame::default();
+        manager.sync_visible_cabinets(&[hwnd], style, 1200, null_mut());
+        assert_eq!(frame.accent, [(4, 0xC005102B)], "first open still needs an app switch");
+        assert!(frame.attributes.contains(&(35, 0x00103080)));
+        assert!(frame.attributes.contains(&(38, 1)));
+        assert!(frame.margins.is_empty(), "a retry must preserve Explorer's native frame too");
+        assert_eq!(frame.redraws, [0x485]);
+
+        // Use the latest color for the last pass, then stop touching the frame.
+        settings.explorer_tint_argb = 0xFF102030;
+        let changed = ExplorerStyle::from_settings(settings);
+        manager.sync_visible_cabinets(&[hwnd], changed, 1300, null_mut());
+        frame = Frame::default();
+        manager.sync_visible_cabinets(&[hwnd], changed, 2000, null_mut());
+        assert!(frame.attributes.contains(&(35, 0x00302010)));
+        manager.sync_visible_cabinets(&[hwnd], changed, 2750, null_mut());
+        manager.sync_visible_cabinets(&[hwnd], changed, 3500, null_mut());
+        assert_eq!(frame.redraws, [0x485]);
+        assert_eq!(frame.accent.len(), 1);
+        assert_eq!(manager.next_refresh, 0);
+
+        frame = Frame::default();
+        manager.sync_visible_cabinets(&[hwnd], changed, 4000, hwnd);
+        assert_eq!(frame.attributes, [(35, 0x00302010)]);
+        assert!(frame.margins.is_empty() && frame.redraws.is_empty() && frame.accent.is_empty());
+        assert_eq!(manager.next_refresh, 0);
+
+        manager.sync_visible_cabinets(&[], changed, 4100, null_mut());
+        manager.sync_visible_cabinets(&[hwnd], changed, 4200, null_mut());
+        assert_eq!(frame.redraws, [0x485], "a reused hidden window is a new opening");
+        assert_eq!(manager.next_refresh, 4340);
+        manager.restore_all_cabinets(false);
+        assert_eq!(manager.next_refresh, 0);
+        assert!(frame.attributes.ends_with(&[(35, 0xFFFFFFFF)]));
+    }
+}
+
+#[test]
 fn slider_recolors_client_without_repainting_and_disable_restores_custom_frame() {
     let mut frame = Frame::default();
     // Mirror the DLL's zero-initialized storage. Hooks and brushes stay disabled.
@@ -441,43 +502,62 @@ fn slider_recolors_client_without_repainting_and_disable_restores_custom_frame()
     c.hwnd = core::ptr::addr_of_mut!(frame).cast();
     c.original_backdrop = 4;
     c.original_border = 0x00112233;
+    c.original_caption = 0x00445566;
     c.original_accent.gradient_color = 0xCC445566;
     let mut style = ExplorerStyle::from_settings(BackdropSettings::default_native());
     unsafe {
-        manager.apply_style_to_cabinet(&mut c, style);
+        manager.apply_style_to_cabinet(&mut c, style, true);
     }
     let initial = style.accent_abgr();
     style.transparency = 30;
     unsafe {
-        manager.apply_style_to_cabinet(&mut c, style);
+        manager.apply_style_to_cabinet(&mut c, style, false);
     }
     assert_eq!(frame.redraws, [0x485], "unchanged shade should not repaint");
     let same_shade = style.accent_abgr();
     style.transparency = 55;
     unsafe {
-        manager.apply_style_to_cabinet(&mut c, style);
+        manager.apply_style_to_cabinet(&mut c, style, false);
     }
-    assert_eq!(frame.attributes, [(34, style.border_colorref()), (38, 1)]);
-    assert_eq!(frame.margins, [[-1; 4]]);
+    assert_eq!(frame.attributes, [(34, style.border_colorref()), (35, 0x00161213), (38, 1)]);
+    assert!(frame.margins.is_empty());
     assert_eq!(frame.accent, [(4, initial), (4, same_shade), (4, style.accent_abgr())]);
     assert_eq!(frame.redraws, [0x485]);
 
     style.frosted = false;
     unsafe {
-        manager.apply_style_to_cabinet(&mut c, style);
+        manager.apply_style_to_cabinet(&mut c, style, false);
     }
     manager.cabinets[0] = c;
     unsafe {
         manager.restore_all_cabinets(false);
     }
-    assert_eq!(frame.attributes[2..], [(38, 4), (34, 0x00112233)]);
-    assert_eq!(frame.margins, [[-1; 4], [0; 4]]);
+    assert_eq!(frame.attributes[3..], [(38, 4), (34, 0x00112233), (35, 0x00445566)]);
+    assert!(frame.margins.is_empty());
     assert_eq!(frame.accent[3..], [(2, style.accent_abgr()), (0, 0xCC445566)]);
     assert!(!manager.cabinets[0].active);
     unsafe {
         manager.restore_all_cabinets(false);
     }
     assert_eq!(frame.redraws.len(), 3);
+}
+
+#[test]
+fn explorer_without_accent_policy_still_extends_and_restores_the_frame() {
+    let mut frame = Frame::default();
+    let hwnd = core::ptr::addr_of_mut!(frame).cast();
+    let mut manager: ExplorerThemeManager = unsafe { zeroed() };
+    manager.dwm_set_attr = Some(set_attr);
+    manager.dwm_extend = Some(extend);
+    manager.get_wtpid = Some(own_pid);
+    manager.get_class_name = Some(cabinet_class);
+    let style = ExplorerStyle::from_settings(BackdropSettings::default_native());
+    unsafe {
+        manager.sync_visible_cabinets(&[hwnd], style, 0, null_mut());
+        assert_eq!(frame.margins, [[-1; 4]]);
+        manager.restore_all_cabinets(false);
+    }
+    assert_eq!(frame.margins, [[-1; 4], [0; 4]]);
 }
 
 #[test]

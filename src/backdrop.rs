@@ -504,6 +504,27 @@ impl TaskbarBackdrop {
             && (1..=3).contains(&state) && self.shared.read_int(20) > 0
     }
 
+    pub fn on_shell_window_shown(&mut self, hwnd: HWND) {
+        if hwnd.is_null() || self.current_explorer_pid == 0 { return; }
+        let mut class = [0u16; 32];
+        let len = get_window_class_name(hwnd, &mut class);
+        if !class[..len].iter().copied().eq("CabinetWClass".encode_utf16()) { return; }
+        if !self.owns_shared_ipc() || self.shared.read_int(124) == 0 { return; }
+
+        // Only wake the folder's worker. A shell notification isn't a settings
+        // change and must not trigger a taskbar, Start, or Settings repaint.
+        let pid = get_window_pid(hwnd);
+        if pid == self.current_explorer_pid {
+            self.shared.signal_event_handle(0);
+        } else if pid != 0 {
+            if pid == self.shared.read_int(184) as u32 {
+                self.shared.signal_event_handle(3);
+            } else {
+                self.refresh_folder_host(self.current_explorer_pid, self.shared.elapsed_ms());
+            }
+        }
+    }
+
     fn refresh_folder_host(&mut self, taskbar_pid: u32, now: u32) {
         let previous = self.shared.read_int(184) as u32;
         if previous != 0 {
