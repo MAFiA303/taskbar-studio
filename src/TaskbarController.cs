@@ -479,6 +479,7 @@ namespace TaskbarStudio
                 try { overlay.Restore(); }
                 finally { RestoreAutoHideAfterOverlay(); }
             }
+            KickCompactRefresh();
             ScheduleSave();
         }
 
@@ -660,6 +661,7 @@ namespace TaskbarStudio
             if (RefreshTintColor()) BumpColorVersion();
             if (NeedsBackdrop || NeedsAnyShellTheme) RefreshBackdrop(true);
             if (OverlayTaskbar) RefreshOverlay();
+            KickCompactRefresh();
         }
 
         internal void OnTaskbarCreated()
@@ -774,6 +776,18 @@ namespace TaskbarStudio
             AutoHide = enabled;
             revealTimer.IsEnabled = enabled;
             Repair = RepairResult.Idle;
+            KickCompactRefresh();
+        }
+
+        // Explorer resets Shell_TrayWnd's HRGN asynchronously on ABM_SETSTATE, SPI_SETWORKAREA, and theme changes.
+        private void KickCompactRefresh()
+        {
+            if (!Compact) return;
+            taskbar.InvalidateCache();
+            compactSteadyTicks = 0;
+            compactTimer.IntervalMs = 250;
+            compactTimer.IsEnabled = true;
+            RefreshCompact();
         }
 
         internal async void RepairAutoHide(bool restartConfirmed)

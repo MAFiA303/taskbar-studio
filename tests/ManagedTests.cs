@@ -28,10 +28,12 @@ namespace TaskbarStudio
                     && TaskbarBackdrop.CountFolderWindows(32, 32) == 61 && TaskbarBackdrop.CountFolderWindows(-1, 4) == 4,
                     "Separate folder hosts must contribute to the count without corrupting the adjacent status flags.");
                 TestPalette();
+                TestTrayMenu(args.Length == 0 ? null : args[0]);
+                TestCompactPreservedAfterExternalReset();
                 TestPublication();
                 TestSettings();
                 TestShellControls(args.Length == 0 ? null : args[0]);
-                Console.WriteLine("Managed palette, backdrop publication, settings migration and 5-tab WPF shell tests passed.");
+                Console.WriteLine("Managed palette, black tray menu, backdrop publication, settings migration and 5-tab WPF shell tests passed.");
                 return 0;
             }
             catch (Exception error)
@@ -44,6 +46,125 @@ namespace TaskbarStudio
         private static void Check(bool condition, string description)
         {
             if (!condition) throw new InvalidOperationException(description);
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr CreateWindowExW(uint exStyle, string className, string title, uint style,
+            int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+
+        [DllImport("user32.dll")]
+        private static extern bool DestroyWindow(IntPtr hwnd);
+
+        // Regression for reported bug (2026-12-13):
+        // "when i chose those options, the mene no longer remember that it was compact"
+        // Toggling Auto-hide or Extend under taskbar causes Explorer to reset Shell_TrayWnd's HRGN
+        // to a full-width SIMPLEREGION (0,0,W,H). TaskbarShape must detect external region resets even
+        // when the measured sections, radius, and bar width are unchanged, and re-apply the compact shape.
+        private static void TestCompactPreservedAfterExternalReset()
+        {
+            IntPtr dummy = CreateWindowExW(0x00000080, "STATIC", "", 0, 0, 0, 3440, 48,
+                IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            Check(dummy != IntPtr.Zero, "Test host window must be created.");
+            var shape = new CompactTaskbar();
+            try
+            {
+                uint pid;
+                Native.GetWindowThreadProcessId(dummy, out pid);
+                var bar = new ScreenRect(0, 1392, 3440, 48);
+                var layout = new TaskbarLayout
+                {
+                    Window = dummy,
+                    ProcessId = pid,
+                    Bounds = bar,
+                    Scale = 1.0,
+                    Sections = new[]
+                    {
+                        new ScreenRect(1200, 0, 900, 48),
+                        new ScreenRect(3100, 0, 340, 48)
+                    }
+                };
+                var position = new TaskbarPosition
+                {
+                    Window = dummy,
+                    Bar = bar,
+                    Screen = new ScreenRect(0, 0, 3440, 1440),
+                    Scale = 1.0
+                };
+
+                Check(shape.Apply(layout, position, 22), "Initial compact shape must apply.");
+                // Simulate Windows Explorer resetting Shell_TrayWnd's region during ABM_SETSTATE / SPI_SETWORKAREA.
+                IntPtr fullBar = Native.CreateRectRgn(0, 0, 3440, 48);
+                Check(Native.SetWindowRgn(dummy, fullBar, false) != 0, "Simulate Explorer full-bar HRGN reset.");
+
+                // Re-applying with identical layout/radius must detect the external reset and re-apply compact!
+                Check(shape.Apply(layout, position, 22),
+                    "Reported regression: compact taskbar must re-apply after Explorer resets Shell_TrayWnd's HRGN (Auto-hide / Extend under taskbar).");
+
+                IntPtr probe = Native.CreateRectRgn(0, 0, 0, 0);
+                try
+                {
+                    int rgnType = Native.GetWindowRgn(dummy, probe);
+                    Check(rgnType == 3, "Compact multi-section taskbar must restore COMPLEXREGION (3), got " + rgnType);
+                }
+                finally { Native.DeleteObject(probe); }
+
+                // Also test Explorer removing the window region completely (SetWindowRgn NULL).
+                Check(Native.SetWindowRgn(dummy, IntPtr.Zero, false) != 0, "Simulate Explorer clearing HRGN to NULL.");
+                Check(shape.Apply(layout, position, 22),
+                    "Compact taskbar must re-apply when Explorer clears Shell_TrayWnd's HRGN to NULL.");
+
+                // Steady-state re-check with intact compact region must remain a no-op (return false).
+                Check(!shape.Apply(layout, position, 22),
+                    "Intact compact region must stay a zero-repaint no-op on steady ticks.");
+            }
+            finally
+            {
+                shape.Restore();
+                DestroyWindow(dummy);
+            }
+        }
+
+        private static void TestTrayMenu(string previewPath)
+        {
+            TrayMenuItem[] items = BackgroundStudio.BuildTrayMenuItems(false, true, true, true);
+            Check(items.Length == 4 && items[0].Id == 1 && items[0].Text == "Auto-hide taskbar" && !items[0].Checked
+                && items[1].Id == 2 && items[1].Text == "Extend under taskbar" && items[1].Checked
+                && items[2].IsSeparator
+                && items[3].Id == 3 && items[3].Text == "Exit" && items[3].Enabled,
+                "Tray menu must stay compact with Auto-hide taskbar, Extend under taskbar, separator, and Exit.");
+
+            TrayMenuLayout layout = TrayMenu.MeasureForTest(items, 144); // 150% DPI
+            Check(layout.Width >= 250 && layout.Height > 0, "Tray menu layout must scale cleanly at 150% DPI.");
+            for (int i = 0; i < items.Length; i++)
+            {
+                int midY = layout.ItemTops[i] + layout.ItemHeights[i] / 2;
+                int expected = items[i].IsSeparator ? -1 : i;
+                Check(layout.HitTest(layout.Width / 2, midY, items) == expected,
+                    "Tray menu hit test must match rendered row geometry for item " + i);
+            }
+            Check(layout.HitTest(-1, 10, items) == -1 && layout.HitTest(layout.Width, 10, items) == -1,
+                "Out-of-bounds coordinates must not hit menu items.");
+
+            int x, y;
+            TrayMenuLayout.AnchorRect(1910, 1060, layout.Width, layout.Height, 0, 0, 1920, 1080, 6, out x, out y);
+            Check(x >= 6 && x + layout.Width <= 1914 && y >= 6 && y + layout.Height <= 1060 - 6,
+                "Tray menu near bottom-right corner must open cleanly above and inside the monitor.");
+
+            int w, h;
+            byte[] pixels = TrayMenu.RenderPreviewBgra(items, 144, 1, out w, out h);
+            // Verify true black background pixel (#0B0A0D -> B=0x0D, G=0x0A, R=0x0B) inside outer margin.
+            int sampleOffset = (2 * w + 2) * 4;
+            Check(pixels[sampleOffset] == 0x0D && pixels[sampleOffset + 1] == 0x0A && pixels[sampleOffset + 2] == 0x0B,
+                "Tray menu must render in true black Mafium theme (#0B0A0D).");
+
+            if (previewPath != null)
+            {
+                string trayPng = Path.Combine(Path.GetDirectoryName(previewPath), "tray-menu-preview.png");
+                BitmapSource bmp = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgra32, null, pixels, w * 4);
+                var encoder = new PngBitmapEncoder();
+                encoder.Frames.Add(BitmapFrame.Create(bmp));
+                using (Stream output = File.Create(trayPng)) encoder.Save(output);
+            }
         }
 
         private static void TestPalette()
@@ -222,7 +343,9 @@ namespace TaskbarStudio
             split.Invoke(studio, new object[] { 0x300 | 33 });
 
             var tabs = (TabControl)window.FindName("Tabs");
-            Check(tabs.Items.Count == 5, "Expect General, Shell, File Explorer, Start menu, and Settings tabs.");
+            Check(tabs.Items.Count == 5, "Expect General, Taskbar, File Explorer, Start menu, and Settings tabs.");
+            Check(string.Equals(System.Windows.Automation.AutomationProperties.GetName((DependencyObject)window.FindName("TaskbarTab")), "Taskbar", StringComparison.Ordinal),
+                "Taskbar tab must be labeled Taskbar (not Shell) so taskbar controls are discoverable.");
             tabs.SelectedIndex = 1;
             var radiusRow = (FrameworkElement)((Slider)window.FindName("Radius")).Parent;
             var splitRow = (FrameworkElement)((FrameworkElement)((Slider)window.FindName("SplitWidth")).Parent).Parent;

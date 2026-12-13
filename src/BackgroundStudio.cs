@@ -425,88 +425,29 @@ namespace TaskbarStudio
             Shell_NotifyIcon(visible ? 0u : 2u, ref data);
         }
 
+        internal static TrayMenuItem[] BuildTrayMenuItems(bool autoHide, bool overlayTaskbar, bool canToggle, bool canExit)
+        {
+            return new[]
+            {
+                TrayMenuItem.Action(1, "Auto-hide taskbar", autoHide, canToggle),
+                TrayMenuItem.Action(2, "Extend under taskbar", overlayTaskbar, canToggle),
+                TrayMenuItem.Separator(),
+                TrayMenuItem.Action(3, "Exit", false, canExit)
+            };
+        }
+
         private void OpenTrayMenu()
         {
             ScreenPoint pointer;
             if (!Native.TryGetPointer(out pointer)) return;
-            IntPtr menu = CreatePopupMenu();
-            if (menu == IntPtr.Zero) return;
-            var bitmaps = new IntPtr[MafiumBrand.Colors.Length];
-            try
-            {
-                const uint checkedFlag = 0x0008;
-                const uint disabledFlag = 0x0001;
-                uint toggleLock = controller.RepairInProgress ? disabledFlag : 0u;
-
-                AppendMenu(menu, 0, new UIntPtr(1), "Open Taskbar Studio");
-                AppendMenu(menu, 0x800, UIntPtr.Zero, null);
-                AppendMenu(menu, toggleLock | (controller.Transparency == 100 ? checkedFlag : 0u), new UIntPtr(3), "Clear taskbar (100%)");
-                AppendMenu(menu, toggleLock | (controller.Compact ? checkedFlag : 0u), new UIntPtr(4), "Compact taskbar");
-                AppendMenu(menu, toggleLock | (controller.OverlayTaskbar ? checkedFlag : 0u), new UIntPtr(6), "Extend windows under taskbar");
-                AppendMenu(menu, 0x800, UIntPtr.Zero, null);
-                AppendMenu(menu, toggleLock | (controller.ThemeStartMenu ? checkedFlag : 0u), new UIntPtr(7), "Theme Start menu");
-                AppendMenu(menu, toggleLock | (controller.ThemeFileExplorer ? checkedFlag : 0u), new UIntPtr(8), "Theme File Explorer");
-                AppendMenu(menu, toggleLock | (controller.ThemeWindowsSettings ? checkedFlag : 0u), new UIntPtr(9), "Theme Windows Settings");
-                AppendMenu(menu, 0x800, UIntPtr.Zero, null);
-                IntPtr colors = CreatePopupMenu();
-                if (colors != IntPtr.Zero)
-                {
-                    for (int i = 0; i < controller.Swatches.Count; i++)
-                    {
-                        int rgb = controller.Swatches[i];
-                        string hex = "#" + rgb.ToString("X6", CultureInfo.InvariantCulture);
-                        string label = SwatchLabel(hex);
-                        AppendMenu(colors, 0, new UIntPtr((uint)(20 + i)), label + "  " + hex);
-                        bitmaps[i] = CreateSwatch(rgb);
-                        if (bitmaps[i] != IntPtr.Zero)
-                        {
-                            var item = new MenuItemInfo { Size = Marshal.SizeOf(typeof(MenuItemInfo)), Mask = 0x80, Bitmap = bitmaps[i] };
-                            SetMenuItemInfo(colors, (uint)(20 + i), false, ref item);
-                        }
-                    }
-                    AppendMenu(menu, 0x10, new UIntPtr((ulong)colors.ToInt64()), "Preview a palette color");
-                }
-                AppendMenu(menu, 0x800, UIntPtr.Zero, null);
-                AppendMenu(menu, controller.RepairInProgress ? 1u : 0u, new UIntPtr(2), "Exit Taskbar Studio");
-                Native.SetForegroundWindow(window);
-                int selection = TrackPopupMenu(menu, 0x102, (int)pointer.X, (int)pointer.Y, 0, window, IntPtr.Zero);
-                Native.PostMessage(window, 0, IntPtr.Zero, IntPtr.Zero);
-                if (selection == 1) OpenSettings();
-                else if (selection == 2 && !controller.RepairInProgress) RequestExit();
-                else if (selection == 3 && !controller.RepairInProgress) controller.ToggleClearTaskbar();
-                else if (selection == 4 && !controller.RepairInProgress) controller.SetCompact(!controller.Compact);
-                else if (selection == 6 && !controller.RepairInProgress) controller.SetOverlayTaskbar(!controller.OverlayTaskbar);
-                else if (selection == 7 && !controller.RepairInProgress) controller.SetThemeStartMenu(!controller.ThemeStartMenu);
-                else if (selection == 8 && !controller.RepairInProgress) controller.SetThemeFileExplorer(!controller.ThemeFileExplorer);
-                else if (selection == 9 && !controller.RepairInProgress) controller.SetThemeWindowsSettings(!controller.ThemeWindowsSettings);
-                else if (selection >= 20 && selection < 20 + controller.Swatches.Count)
-                    OpenSettings(controller.Swatches[selection - 20]);
-            }
-            finally
-            {
-                DestroyMenu(menu);
-                foreach (IntPtr bitmap in bitmaps)
-                    if (bitmap != IntPtr.Zero) Native.DeleteObject(bitmap);
-            }
-        }
-
-        private static string SwatchLabel(string hex)
-        {
-            foreach (var swatch in MafiumBrand.Colors)
-                if (string.Equals(swatch.Item2, hex, StringComparison.OrdinalIgnoreCase))
-                    return swatch.Item1;
-            return "Custom";
-        }
-
-        private static IntPtr CreateSwatch(int rgb)
-        {
-            const int size = 12;
-            int tint = unchecked((int)0xFF000000) | (rgb & 0xFFFFFF);
-            var pixels = new int[size * size];
-            for (int i = 0; i < pixels.Length; i++)
-                pixels[i] = i < size || i >= pixels.Length - size || i % size == 0 || i % size == size - 1
-                    ? unchecked((int)0xFF383440) : tint;
-            return CreateBitmap(size, size, 1, 32, pixels);
+            controller.SynchronizeAutoHide();
+            bool canToggle = !controller.RepairInProgress && controller.TaskbarAvailable;
+            TrayMenuItem[] items = BuildTrayMenuItems(controller.AutoHide, controller.OverlayTaskbar,
+                canToggle, !controller.RepairInProgress);
+            int selection = TrayMenu.Show(window, (int)pointer.X, (int)pointer.Y, items);
+            if (selection == 1 && !controller.RepairInProgress) controller.SetAutoHide(!controller.AutoHide);
+            else if (selection == 2 && !controller.RepairInProgress) controller.SetOverlayTaskbar(!controller.OverlayTaskbar);
+            else if (selection == 3 && !controller.RepairInProgress) RequestExit();
         }
 
         private delegate IntPtr WindowProcedure(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
@@ -550,16 +491,6 @@ namespace TaskbarStudio
             internal IntPtr BalloonIcon;
         }
 
-        [StructLayout(LayoutKind.Sequential)]
-        private struct MenuItemInfo
-        {
-            internal int Size;
-            internal uint Mask, Type, State, Id;
-            internal IntPtr SubMenu, CheckedBitmap, UncheckedBitmap, Data, Text;
-            internal uint TextLength;
-            internal IntPtr Bitmap;
-        }
-
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandle(string module);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr LoadIcon(IntPtr module, IntPtr name);
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern ushort RegisterClassEx(ref WindowClass windowClass);
@@ -571,12 +502,6 @@ namespace TaskbarStudio
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern uint RegisterWindowMessage(string name);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int MessageBox(IntPtr window, string text, string title, uint flags);
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)] private static extern bool Shell_NotifyIcon(uint message, ref NotifyIconData data);
-        [DllImport("user32.dll")] private static extern IntPtr CreatePopupMenu();
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool AppendMenu(IntPtr menu, uint flags, UIntPtr id, string text);
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool SetMenuItemInfo(IntPtr menu, uint item, bool byPosition, ref MenuItemInfo info);
-        [DllImport("user32.dll")] private static extern int TrackPopupMenu(IntPtr menu, uint flags, int x, int y, int reserved, IntPtr window, IntPtr rect);
-        [DllImport("user32.dll")] private static extern bool DestroyMenu(IntPtr menu);
-        [DllImport("gdi32.dll")] private static extern IntPtr CreateBitmap(int width, int height, uint planes, uint bitsPerPixel, int[] bits);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetMessage(out NativeMsg msg, IntPtr window, uint min, uint max);
         [DllImport("user32.dll")] private static extern bool TranslateMessage(ref NativeMsg msg);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr DispatchMessage(ref NativeMsg msg);

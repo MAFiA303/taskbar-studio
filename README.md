@@ -10,9 +10,9 @@ Double-click **Taskbar Studio.exe** on Windows 11. The app runs under your accou
 - **1-click surface colors & link toggles**: Every surface tab shows all 6 palette swatches inline plus a clickable hex/color pill—clicking any swatch or applying a custom color from the floating popup automatically unlinks that surface and applies immediately. Click the chain icon to re-link a surface’s transparency or color back to General (or Start background for Start’s inner panels).
 - **Preview & Launch at sign-in**: The top Preview card updates live for the selected tab and shows pending color edits before you click **Apply**. Use **Launch at sign-in** in the bottom footer to start Taskbar Studio automatically in the notification area.
 
-## Shell (Windows taskbar)
+## Taskbar
 
-**Shell** controls the Windows taskbar’s transparency and color. At 0% (with color linked to General) the original bar returns. At 100% the background is completely clear while icons, the clock, and the system tray stay sharp and opaque. You can also assign a custom color override even at 0% (solid) or anywhere in between. The notification icon menu includes a **Clear taskbar (100%)** shortcut.
+**Taskbar** controls the Windows taskbar’s transparency, color, compact mode, auto-hide, and extend-under-taskbar behavior. At 0% (with color linked to General) the original bar returns. At 100% the background is completely clear while icons, the clock, and the system tray stay sharp and opaque. You can also assign a custom color override even at 0% (solid) or anywhere in between. Left-click the notification area icon to open Settings, or right-click for the compact black quick menu (**Auto-hide taskbar**, **Extend under taskbar**, **Exit**).
 
 Taskbar Studio uses Windows’ XAML Diagnostics API (`InitializeXamlDiagnosticsEx`) to load its embedded native library (`TaskbarBackdropTap.dll`) into the processes it themes.
 

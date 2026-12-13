@@ -412,12 +412,40 @@ namespace TaskbarStudio
     {
         private const int RegionError = 0;
         private const int RegionUnion = 2;
+        private const int RegionCopy = 5;
         private IntPtr styledWindow;
         private uint styledProcess;
         private IntPtr originalRegion;
+        private IntPtr appliedRegion;
+        private IntPtr probeRegion;
         private ScreenRect[] appliedSections;
         private int appliedRadius = -1;
         private double appliedBarWidth;
+
+        internal void InvalidateCache()
+        {
+            appliedSections = null;
+            appliedRadius = -1;
+            appliedBarWidth = 0;
+        }
+
+        private bool IsAppliedRegionIntact(IntPtr window)
+        {
+            if (appliedRegion == IntPtr.Zero) return false;
+            if (probeRegion == IntPtr.Zero) probeRegion = EmptyRegion();
+            return Native.GetWindowRgn(window, probeRegion) != RegionError
+                && Native.EqualRgn(probeRegion, appliedRegion);
+        }
+
+        private void SaveAppliedRegion(IntPtr source)
+        {
+            if (appliedRegion == IntPtr.Zero) appliedRegion = EmptyRegion();
+            if (Native.CombineRgn(appliedRegion, source, IntPtr.Zero, RegionCopy) == RegionError)
+            {
+                Native.DeleteObject(appliedRegion);
+                appliedRegion = IntPtr.Zero;
+            }
+        }
 
         internal bool Apply(TaskbarLayout layout, TaskbarPosition position, int cornerRadius)
         {
@@ -427,7 +455,8 @@ namespace TaskbarStudio
 
             int radius = (int)Math.Round(cornerRadius * layout.Scale);
             if (styledWindow == layout.Window && appliedRadius == radius
-                && appliedBarWidth == layout.Bounds.Width && SameSections(appliedSections, layout.Sections))
+                && appliedBarWidth == layout.Bounds.Width && SameSections(appliedSections, layout.Sections)
+                && IsAppliedRegionIntact(layout.Window))
             {
                 return false;
             }
@@ -442,11 +471,13 @@ namespace TaskbarStudio
                 int existingType = Native.GetWindowRgn(layout.Window, current);
                 if (existingType != RegionError && Native.EqualRgn(current, next))
                 {
+                    SaveAppliedRegion(next);
                     appliedSections = layout.Sections;
                     appliedRadius = radius;
                     appliedBarWidth = layout.Bounds.Width;
                     return false;
                 }
+                SaveAppliedRegion(next);
                 if (Native.SetWindowRgn(layout.Window, next, true) == 0)
                     throw new Win32Exception("Windows could not apply the compact taskbar region.");
                 next = IntPtr.Zero; // The window manager owns this region after SetWindowRgn succeeds.
@@ -487,9 +518,9 @@ namespace TaskbarStudio
 
         internal void Restore()
         {
-            appliedSections = null;
-            appliedRadius = -1;
-            appliedBarWidth = 0;
+            InvalidateCache();
+            if (appliedRegion != IntPtr.Zero) { Native.DeleteObject(appliedRegion); appliedRegion = IntPtr.Zero; }
+            if (probeRegion != IntPtr.Zero) { Native.DeleteObject(probeRegion); probeRegion = IntPtr.Zero; }
             if (styledWindow == IntPtr.Zero) return;
             IntPtr restored = styledWindow;
             if (SameWindow(styledWindow, styledProcess))

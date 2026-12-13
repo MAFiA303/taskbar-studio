@@ -610,10 +610,10 @@
                                 </StackPanel>
                             </Border>
                         </TabItem>
-                        <TabItem x:Name="TaskbarTab" AutomationProperties.Name="Shell">
+                        <TabItem x:Name="TaskbarTab" AutomationProperties.Name="Taskbar">
                             <TabItem.Header>
                                 <StackPanel>
-                                    <TextBlock Text="Shell" FontSize="14.5" HorizontalAlignment="Center" />
+                                    <TextBlock Text="Taskbar" FontSize="14.5" HorizontalAlignment="Center" />
                                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,3,0,0">
                                         <Border x:Name="TaskbarDot" Style="{StaticResource TabDot}" />
                                         <Path x:Name="TaskbarIcon" Style="{StaticResource TabLink}" />
