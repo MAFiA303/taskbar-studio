@@ -1,0 +1,528 @@
+use super::*;
+
+#[test]
+fn only_neutral_pane_fills_match_the_current_theme() {
+    assert!(pane_color(0x202020, false));
+    assert!(pane_color(0xFEFEFC, true));
+    assert!(!pane_color(0xFFFFFF, false));
+    assert!(!pane_color(0x202020, true));
+    for color in [0, 0x303030, 0x444444, 0xEFEFEF, 0x282018, 0x0078D4] {
+        assert!(!pane_color(color, false) && !pane_color(color, true));
+    }
+}
+
+#[test]
+fn marker_fills_survive_lost_alpha_and_theme_switches() {
+    for light in [true, false] {
+        for bg in [0, 0x80401808] {
+            let mut row = [
+                MARKER_DARK,
+                MARKER_LIGHT,
+                MARKER_DARK & 0xFFFFFF,
+                MARKER_LIGHT & 0xFFFFFF,
+            ];
+            finish_row(&mut row, bg, light);
+            assert_eq!(row, [bg; 4]);
+        }
+    }
+}
+
+#[test]
+fn glyphs_and_icons_keep_their_color_and_existing_alpha() {
+    let mut row = [
+        0, 0x131313, 0x202020, 0xFFFFFF, 0x0067C0, 0x70503010, 0xFF202020,
+    ];
+    finish_row(&mut row, 0, false);
+    assert_eq!(
+        row,
+        [0xFF000000, 0xFF131313, 0xFF202020, 0xFFFFFFFF, 0xFF0067C0, 0x70503010, 0xFF202020]
+    );
+}
+
+#[test]
+fn only_unbroken_background_runs_become_glass() {
+    for (light, color) in [(true, 0xFFFFFF), (false, 0x202020)] {
+        let mut row = [color; 32];
+        row[15] = 0x424242;
+        finish_row(&mut row, 0x80401808, light);
+        assert_eq!(row[..15], [0xFF000000 | color; 15]);
+        assert_eq!(row[15], 0xFF424242);
+        assert_eq!(row[16..], [0x80401808; 16]);
+
+        let mut highlight = [0x383838; 32];
+        finish_row(&mut highlight, 0, light);
+        assert_eq!(highlight, [0xFF383838; 32]);
+    }
+}
+
+#[test]
+fn paint_limits_include_stride_and_reject_overflow() {
+    assert!(valid_paint(1, 1, 1));
+    assert!(valid_paint(4095, 4096, 4096));
+    assert!(!valid_paint(4095, 4096, 4097));
+    assert!(!valid_paint(4, 1, 3));
+    assert!(!valid_paint(1, 1, -1));
+    assert!(!valid_paint(0, 1, 1));
+    assert!(!valid_paint(1, 0, 1));
+    assert!(!valid_paint(1, usize::MAX, 2));
+}
+
+#[test]
+fn shared_sliders_keep_the_managed_layout_and_legacy_defaults() {
+    use core::mem::offset_of;
+    assert_eq!(offset_of!(SharedBackdropState, shell_transparency), 104);
+    assert_eq!(offset_of!(SharedBackdropState, shell_tint_argb), 108);
+    assert_eq!(offset_of!(SharedBackdropState, explorer_light), 164);
+    assert_eq!(offset_of!(SharedBackdropState, explorer_transparency), 168);
+    assert_eq!(offset_of!(SharedBackdropState, reserved_search), 172);
+    assert_eq!(offset_of!(SharedBackdropState, reserved_suggestions), 176);
+    assert_eq!(offset_of!(SharedBackdropState, taskbar_owner), 180);
+    assert_eq!(offset_of!(SharedBackdropState, folder_pid), 184);
+    assert_eq!(offset_of!(SharedBackdropState, folder_state), 188);
+    assert_eq!(offset_of!(SharedBackdropState, folder_windows), 192);
+    assert_eq!(offset_of!(SharedBackdropState, start_pinned_panels), 196);
+    assert_eq!(offset_of!(SharedBackdropState, start_folder_panels), 200);
+    assert_eq!(offset_of!(SharedBackdropState, explorer_tint_argb), 204);
+    assert_eq!(offset_of!(SharedBackdropState, start_pinned_tint_argb), 208);
+    assert_eq!(offset_of!(SharedBackdropState, start_folder_tint_argb), 212);
+    assert_eq!(offset_of!(SharedBackdropState, start_pinned_transparency), 216);
+    assert_eq!(offset_of!(SharedBackdropState, start_folder_transparency), 220);
+    assert_eq!(offset_of!(SharedBackdropState, settings_tint_argb), 224);
+    assert_eq!(offset_of!(SharedBackdropState, settings_transparency), 228);
+    assert_eq!(size_of::<SharedBackdropState>(), 232);
+
+    // Local storage only. No shell connection or background worker.
+    let mut shared: SharedBackdropState = unsafe { zeroed() };
+    let mut engine: TapEngine = unsafe { zeroed() };
+    engine.shared_view = core::ptr::addr_of_mut!(shared);
+    shared.shell_transparency.store(45, Ordering::Release);
+    shared.shell_tint_argb.store(0xFF803010, Ordering::Release);
+    let legacy = unsafe { engine.read_shared_settings() };
+    assert_eq!(legacy.explorer_transparency, 45);
+    assert_eq!(legacy.settings_transparency, 45);
+    assert_eq!(legacy.start_pinned_transparency, 0);
+    assert_eq!(legacy.start_folder_transparency, 0);
+    assert_eq!(legacy.target_tint(HOST_SYSTEM_SETTINGS, TARGET_KIND_SHELL_BACKDROP), 0xFF803010);
+
+    shared.explorer_transparency.store(1, Ordering::Release);
+    shared.explorer_tint_argb.store(0xFF1F8B4C, Ordering::Release);
+    shared.settings_transparency.store(64, Ordering::Release);
+    shared.settings_tint_argb.store(0xFF0078D4, Ordering::Release);
+    shared.start_pinned_transparency.store(36, Ordering::Release);
+    shared.start_pinned_tint_argb.store(0xFF131216, Ordering::Release);
+    shared.start_folder_transparency.store(21, Ordering::Release);
+    shared.start_folder_tint_argb.store(0xFFDF2B68, Ordering::Release);
+    shared.reserved_search.store(101, Ordering::Release);
+    shared.reserved_suggestions.store(58, Ordering::Release);
+    let sliders = unsafe { engine.read_shared_settings() };
+    assert_eq!(sliders.explorer_transparency, 0);
+    assert_eq!(sliders.explorer_tint_argb, 0xFF1F8B4C);
+    assert_eq!(sliders.settings_transparency, 63);
+    assert_eq!(sliders.target_transparency(HOST_SYSTEM_SETTINGS, TARGET_KIND_SHELL_BACKDROP), 63);
+    assert_eq!(sliders.target_tint(HOST_SYSTEM_SETTINGS, TARGET_KIND_SHELL_BACKDROP), 0xFF0078D4);
+    assert_eq!(sliders.target_transparency(HOST_START_MENU, TARGET_KIND_START_PINNED), 35);
+    assert_eq!(sliders.target_tint(HOST_START_MENU, TARGET_KIND_START_PINNED), 0xFF131216);
+    assert_eq!(sliders.target_transparency(HOST_START_MENU, TARGET_KIND_START_FOLDER), 20);
+    assert_eq!(sliders.target_tint(HOST_START_MENU, TARGET_KIND_START_FOLDER), 0xFFDF2B68);
+    assert_eq!(sliders.target_transparency(HOST_START_MENU, TARGET_KIND_START_SEARCH), 45);
+    assert_eq!(sliders.target_transparency(HOST_START_MENU, TARGET_KIND_START_SUGGESTIONS), 45);
+    assert_eq!(sliders.shell_transparency, 45);
+    shared
+        .explorer_transparency
+        .store(u32::MAX, Ordering::Release);
+    shared
+        .settings_transparency
+        .store(u32::MAX, Ordering::Release);
+    let clamped = unsafe { engine.read_shared_settings() };
+    assert_eq!(clamped.explorer_transparency, 100);
+    assert_eq!(clamped.settings_transparency, 100);
+}
+
+#[test]
+fn independent_regions_support_per_surface_colors_and_transparencies() {
+    let mut s = BackdropSettings::default_native();
+    s.taskbar_transparency = 9;
+    s.taskbar_tint_argb = 0xFF112233;
+    s.shell_tint_argb = 0xFF803010;
+    s.shell_transparency = 50;
+    s.explorer_transparency = 73;
+    s.explorer_tint_argb = 0xFF206040;
+    s.settings_transparency = 25;
+    s.settings_tint_argb = 0xFF405090;
+    let explorer = ExplorerStyle::from_settings(s);
+    assert_eq!(
+        (explorer.tint, explorer.transparency),
+        (0xFF206040, 73)
+    );
+    assert_eq!(s.target_transparency(HOST_EXPLORER, TARGET_KIND_FILL), 9);
+    assert_eq!(s.target_tint(HOST_EXPLORER, TARGET_KIND_FILL), 0xFF112233);
+    assert_eq!(s.target_mode(TARGET_KIND_FILL, 0), MODE_TINTED);
+    for (host, kind, rgb, alpha) in [
+        (HOST_START_MENU, TARGET_KIND_SHELL_BACKDROP, (0x80, 0x30, 0x10), 128),
+        (HOST_START_MENU, TARGET_KIND_SHELL_CLEAR, (0x80, 0x30, 0x10), 0),
+        (HOST_START_MENU, TARGET_KIND_START_SEARCH, (0x80, 0x30, 0x10), 128),
+        (HOST_START_MENU, TARGET_KIND_START_SUGGESTIONS, (0x80, 0x30, 0x10), 128),
+        (HOST_SYSTEM_SETTINGS, TARGET_KIND_SHELL_BACKDROP, (0x40, 0x50, 0x90), 191),
+        (HOST_SYSTEM_SETTINGS, TARGET_KIND_SHELL_CLEAR, (0x40, 0x50, 0x90), 0),
+    ] {
+        let percent = s.target_transparency(host, kind);
+        let color = WinColor::tint(s.target_tint(host, kind), percent);
+        assert_eq!((color.r, color.g, color.b, color.a), (rgb.0, rgb.1, rgb.2, alpha));
+    }
+    s.shell_transparency = 100;
+    assert!(ExplorerStyle::from_settings(s) == explorer);
+    assert_eq!(
+        s.target_transparency(HOST_SYSTEM_SETTINGS, TARGET_KIND_SHELL_BACKDROP),
+        25
+    );
+    assert!(s.same_settings(&s));
+    let mut other = s;
+    other.explorer_transparency = 12;
+    assert!(s.same_start(&other) && s.same_settings(&other) && s.same_taskbar(&other));
+}
+
+#[test]
+fn only_the_main_panel_applies_acrylic_and_clear_endpoints_have_zero_alpha() {
+    let s = BackdropSettings::default_native();
+    for percent in 0..=100 {
+        let color = WinColor::tint(0xFF123456, percent);
+        assert_eq!(u32::from(color.a), ((100 - percent) * 255 + 50) / 100);
+        assert_eq!(
+            s.target_mode(TARGET_KIND_START_SEARCH, percent),
+            MODE_TINTED
+        );
+        assert_eq!(
+            s.target_mode(TARGET_KIND_START_SUGGESTIONS, percent),
+            MODE_TINTED
+        );
+        let mode = s.target_mode(TARGET_KIND_SHELL_BACKDROP, percent);
+        assert_eq!(mode == MODE_FROSTED, percent > 0 && percent < 100);
+    }
+}
+
+#[test]
+fn late_ancestors_cannot_turn_other_button_borders_into_search() {
+    let mut nodes: NodeMap = unsafe { zeroed() };
+    nodes.insert(1, 0, FLAG_START_MAIN_MENU);
+    nodes.insert(3, 2, 0);
+    assert_eq!(
+        nodes.start_target_matches(TARGET_KIND_START_SEARCH, 3),
+        None
+    );
+    nodes.insert(2, 1, 0);
+    assert_eq!(
+        nodes.start_target_matches(TARGET_KIND_START_SEARCH, 3),
+        Some(false)
+    );
+    assert_eq!(
+        nodes.start_target_matches(TARGET_KIND_START_SUGGESTIONS, 3),
+        Some(true)
+    );
+    nodes.insert(5, 4, 0);
+    assert_eq!(
+        nodes.start_target_matches(TARGET_KIND_START_SEARCH, 5),
+        None
+    );
+    nodes.insert(4, 1, FLAG_START_SEARCH_BTN);
+    assert_eq!(
+        nodes.start_target_matches(TARGET_KIND_START_SEARCH, 5),
+        Some(true)
+    );
+    nodes.insert(6, 0, FLAG_START_SEARCH_BTN);
+    assert_eq!(
+        nodes.start_target_matches(TARGET_KIND_START_SUGGESTIONS, 6),
+        Some(false)
+    );
+}
+
+#[test]
+fn explorer_uses_the_shell_tint_and_full_slider_range() {
+    let mut settings = BackdropSettings::default_native();
+    for color in [0xFF120F16, 0xFF131216, 0xFF8B68E6, 0xFFED5736] {
+        settings.shell_tint_argb = color;
+        for percent in 0..=100 {
+            settings.explorer_transparency = percent;
+            let style = ExplorerStyle::from_settings(settings);
+            assert_eq!(style.tint, color);
+            assert_eq!(style.transparency, percent);
+            assert_eq!(style.alpha(), ((100 - percent) * 255 + 50) / 100);
+        }
+    }
+    for percent in [100, u32::MAX] {
+        settings.explorer_transparency = percent;
+        let clear = ExplorerStyle::from_settings(settings);
+        assert!(!clear.frosted);
+        assert_eq!(clear.alpha(), 0);
+        assert_eq!(clear.pane_pixel(true), 0);
+        assert_eq!(clear.pane_pixel(false), 0);
+    }
+}
+
+#[test]
+fn explorer_glass_keeps_caption_tint_and_shades_only_dark_panes() {
+    let mut settings = BackdropSettings::default_native();
+    settings.shell_tint_argb = 0xFF803010;
+    let opaque = ExplorerStyle::from_settings(settings);
+    assert_eq!(opaque.pane_pixel(false), 0xFF401808);
+    assert_eq!(opaque.pane_pixel(true), 0);
+    settings.explorer_transparency = 50;
+    let glass = ExplorerStyle::from_settings(settings);
+    assert_eq!(glass.alpha(), 128);
+    assert_eq!(glass.pane_pixel(false), 0xC0200C04);
+    assert_eq!(glass.pane_pixel(true), 0);
+    assert_eq!(glass.accent_abgr(), 0xC005102B);
+    settings.shell_mode = MODE_TINTED;
+    let tinted = ExplorerStyle::from_settings(settings);
+    assert_eq!(tinted.accent_abgr(), 0xC005102B);
+    assert_eq!(tinted.pane_pixel(true), 0);
+    settings.explorer_light = true;
+    let light = ExplorerStyle::from_settings(settings);
+    assert_eq!(light.pane_pixel(true), 0);
+    assert_eq!(light.pane_pixel(false), 0x80401808);
+}
+
+#[test]
+fn dark_pane_shade_reaches_clear_without_recoloring_text() {
+    let mut style = ExplorerStyle::from_settings(BackdropSettings::default_native());
+    style.tint = 0xFFB3154D;
+    style.border = 0x7AB3154D;
+    let mut previous = 255;
+    for percent in 0..=100 {
+        style.transparency = percent;
+        let pixel = style.pane_pixel(true);
+        assert_eq!(pixel, 0);
+        let actual = style.accent_abgr();
+        assert!(actual >> 24 <= previous);
+        previous = actual >> 24;
+        let premultiplied = style.pane_pixel(false);
+        for shift in [0, 8, 16] {
+            let blended = (((actual >> shift) & 255) * previous + 127) / 255;
+            assert!(blended.abs_diff((premultiplied >> (16 - shift)) & 255) <= 1);
+        }
+        let mut row = [MARKER_DARK, MARKER_DARK & 0xFFFFFF, 0x00FFFFFF, 0xFF383838];
+        finish_row(&mut row, pixel, false);
+        assert_eq!(row, [pixel, pixel, 0xFFFFFFFF, 0xFF383838]);
+        if percent == 53 {
+            assert_eq!(style.border_colorref(), 0x004D15B3);
+            assert_eq!(actual, 0xB81B073E);
+        }
+    }
+    assert_eq!(previous, 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn direct_pane_copy_preserves_alpha_in_an_offscreen_gdi_bitmap() {
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateCompatibleDC(source: *mut c_void) -> *mut c_void;
+        fn CreateDIBSection(dc: *mut c_void, info: *const BitmapInfoHeader, usage: u32,
+            bits: *mut *mut u32, section: *mut c_void, offset: u32) -> *mut c_void;
+        fn SelectObject(dc: *mut c_void, obj: *mut c_void) -> *mut c_void;
+        fn StretchDIBits(dc: *mut c_void, x: i32, y: i32, w: i32, h: i32, sx: i32,
+            sy: i32, sw: i32, sh: i32, bits: *const u32, info: *const BitmapInfoHeader,
+            usage: u32, op: u32) -> i32;
+        fn GdiFlush() -> i32;
+        fn DeleteObject(obj: *mut c_void) -> i32;
+        fn DeleteDC(dc: *mut c_void) -> i32;
+    }
+
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        assert!(!dc.is_null());
+        let info = BitmapInfoHeader { width: 4, height: -3, size_image: 48, ..PANE_BITMAP };
+        let mut bits = null_mut();
+        let bmp = CreateDIBSection(dc, &info, 0, &mut bits, null_mut(), 0);
+        assert!(!bmp.is_null() && !bits.is_null());
+        let old = SelectObject(dc, bmp);
+        assert!(!old.is_null());
+        core::slice::from_raw_parts_mut(bits, 12).fill(0xFFFFFFFF);
+        let region = NativeRect { left: 1, top: 1, right: 4, bottom: 3 };
+        let copied = copy_pane_pixel(StretchDIBits, dc, &region, 0x78000000);
+        GdiFlush();
+        let pixels = *bits.cast::<[u32; 12]>();
+        SelectObject(dc, old);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+        assert!(copied);
+        assert_eq!(pixels[..5], [0xFFFFFFFF; 5]);
+        assert_eq!(pixels[5..8], [0x78000000; 3]);
+        assert_eq!(pixels[8], 0xFFFFFFFF);
+        assert_eq!(pixels[9..], [0x78000000; 3]);
+    }
+}
+
+#[test]
+fn border_blends_over_tint_in_colorref_order_or_hides() {
+    let mut style = ExplorerStyle::from_settings(BackdropSettings::default_native());
+    style.tint = 0xFF000000;
+    style.border = 0xFF123456;
+    assert_eq!(style.border_colorref(), 0x00563412);
+    style.border = 0x80FF0000;
+    assert_eq!(style.border_colorref(), 0x00000080);
+    style.border = 0x00FFFFFF;
+    assert_eq!(style.border_colorref(), 0xFFFFFFFE);
+}
+
+// The fake HWND points at a local call log. Only these callbacks ever use it.
+#[derive(Default)]
+struct Frame {
+    attributes: Vec<(u32, u32)>,
+    margins: Vec<[i32; 4]>,
+    accent: Vec<(i32, u32)>,
+    redraws: Vec<u32>,
+}
+
+unsafe extern "system" fn set_attr(hwnd: *mut c_void, id: u32, data: *const c_void, _: u32) -> i32 {
+    (*hwnd.cast::<Frame>())
+        .attributes
+        .push((id, *data.cast::<u32>()));
+    S_OK
+}
+unsafe extern "system" fn extend(hwnd: *mut c_void, margins: *const DwmMargins) -> i32 {
+    let m = *margins;
+    (*hwnd.cast::<Frame>())
+        .margins
+        .push([m.left, m.top, m.right, m.bottom]);
+    S_OK
+}
+unsafe extern "system" fn accent(hwnd: *mut c_void, data: *mut WinCompAttrData) -> i32 {
+    let policy = *(*data).data.cast::<AccentPolicy>();
+    (*hwnd.cast::<Frame>()).accent.push((policy.accent_state, policy.gradient_color));
+    1
+}
+unsafe extern "system" fn redraw(
+    hwnd: *mut c_void,
+    _: *const NativeRect,
+    _: *mut c_void,
+    flags: u32,
+) -> i32 {
+    (*hwnd.cast::<Frame>()).redraws.push(flags);
+    1
+}
+unsafe extern "system" fn own_pid(_: *mut c_void, pid: *mut u32) -> u32 {
+    *pid = std::process::id();
+    1
+}
+unsafe extern "system" fn cabinet_class(_: *mut c_void, name: *mut u16, capacity: i32) -> i32 {
+    if capacity < 14 {
+        return 0;
+    }
+    for (i, ch) in "CabinetWClass\0".encode_utf16().enumerate() {
+        *name.add(i) = ch;
+    }
+    13
+}
+
+#[test]
+fn slider_recolors_client_without_repainting_and_disable_restores_custom_frame() {
+    let mut frame = Frame::default();
+    // Mirror the DLL's zero-initialized storage. Hooks and brushes stay disabled.
+    let mut manager: ExplorerThemeManager = unsafe { zeroed() };
+    manager.dwm_set_attr = Some(set_attr);
+    manager.dwm_extend = Some(extend);
+    manager.redraw_window = Some(redraw);
+    manager.set_wca = Some(accent);
+    manager.get_wtpid = Some(own_pid);
+    manager.get_class_name = Some(cabinet_class);
+
+    let mut c = manager.cabinets[0];
+    c.hwnd = core::ptr::addr_of_mut!(frame).cast();
+    c.original_backdrop = 4;
+    c.original_border = 0x00112233;
+    c.original_accent.gradient_color = 0xCC445566;
+    let mut style = ExplorerStyle::from_settings(BackdropSettings::default_native());
+    unsafe {
+        manager.apply_style_to_cabinet(&mut c, style);
+    }
+    let initial = style.accent_abgr();
+    style.transparency = 30;
+    unsafe {
+        manager.apply_style_to_cabinet(&mut c, style);
+    }
+    assert_eq!(frame.redraws, [0x485], "unchanged shade should not repaint");
+    let same_shade = style.accent_abgr();
+    style.transparency = 55;
+    unsafe {
+        manager.apply_style_to_cabinet(&mut c, style);
+    }
+    assert_eq!(frame.attributes, [(34, style.border_colorref()), (38, 1)]);
+    assert_eq!(frame.margins, [[-1; 4]]);
+    assert_eq!(frame.accent, [(4, initial), (4, same_shade), (4, style.accent_abgr())]);
+    assert_eq!(frame.redraws, [0x485]);
+
+    style.frosted = false;
+    unsafe {
+        manager.apply_style_to_cabinet(&mut c, style);
+    }
+    manager.cabinets[0] = c;
+    unsafe {
+        manager.restore_all_cabinets(false);
+    }
+    assert_eq!(frame.attributes[2..], [(38, 4), (34, 0x00112233)]);
+    assert_eq!(frame.margins, [[-1; 4], [0; 4]]);
+    assert_eq!(frame.accent[3..], [(2, style.accent_abgr()), (0, 0xCC445566)]);
+    assert!(!manager.cabinets[0].active);
+    unsafe {
+        manager.restore_all_cabinets(false);
+    }
+    assert_eq!(frame.redraws.len(), 3);
+}
+
+#[test]
+fn separate_folder_windows_do_not_replace_taskbar_state() {
+    assert_eq!(explorer_role(0, 45), HOST_EXPLORER);
+    assert_eq!(explorer_role(45, 45), HOST_EXPLORER);
+    assert_eq!(explorer_role(45, 89), HOST_FOLDERS);
+    unsafe {
+        let mut shared: SharedBackdropState = zeroed();
+        let mut engine: TapEngine = zeroed();
+        engine.shared_view = &mut shared;
+        engine.host_kind = HOST_EXPLORER;
+        engine.write_host_pid_and_state(45, TAP_STATE_APPLIED);
+        engine.publish_folders(2);
+        engine.host_kind = HOST_FOLDERS;
+        engine.write_host_pid_and_state(89, TAP_STATE_APPLIED);
+        engine.publish_folders(4);
+        assert_eq!(shared.folder_windows.load(Ordering::Acquire), 4);
+        assert_eq!(shared.folder_pid.load(Ordering::Acquire), 89);
+        engine.publish_folders(0);
+        engine.write_host_pid_and_state(0, TAP_STATE_NONE);
+        assert_eq!(shared.tap_explorer_pid.load(Ordering::Acquire), 45);
+        assert_eq!(shared.tap_state.load(Ordering::Acquire), TAP_STATE_APPLIED);
+        assert_eq!(shared.explorer_themed_windows.load(Ordering::Acquire), 2);
+    }
+}
+
+#[test]
+fn shutdown_releases_only_the_owning_dispatchers_targets_once() {
+    #[repr(C)]
+    struct FakeDispatcher {
+        vtable: *const *const c_void,
+        releases: u32,
+    }
+    unsafe extern "system" fn release(ptr: *mut c_void) -> u32 {
+        (*ptr.cast::<FakeDispatcher>()).releases += 1;
+        1
+    }
+    let methods = [null(), null(), release as *const c_void];
+    let mut first = FakeDispatcher { vtable: methods.as_ptr(), releases: 0 };
+    let mut second = FakeDispatcher { vtable: methods.as_ptr(), releases: 0 };
+    let a = core::ptr::addr_of_mut!(first).cast::<c_void>();
+    let b = core::ptr::addr_of_mut!(second).cast::<c_void>();
+    let mut engine: TapEngine = unsafe { zeroed() };
+    for (i, disp) in [a, b, a].into_iter().enumerate() {
+        engine.targets[i].active = true;
+        engine.targets[i].dispatcher = disp;
+    }
+    unsafe {
+        engine.release_targets(a);
+        engine.release_targets(a);
+        assert_eq!(first.releases, 2);
+        assert_eq!(second.releases, 0);
+        assert!(engine.targets[1].active);
+        engine.release_targets(b);
+        assert_eq!(second.releases, 1);
+        assert!(engine.targets.iter().all(|target| !target.active));
+    }
+}

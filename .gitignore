@@ -1,0 +1,23 @@
+# Local backups, personal settings, and build artifacts
+backup-*/
+*.bak
+*.tmp
+*.log
+*.pdb
+*.user
+*.suo
+studio-settings.xml
+theme-backup.xml
+
+# Compiled binaries (prebuilt Taskbar Studio.exe is published via GitHub Releases)
+Taskbar Studio.exe
+src/TaskbarBackdropTap.dll
+src/libTaskbarBackdropTap.dll.a
+tests/*.exe
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+.vs/
+.vscode/
