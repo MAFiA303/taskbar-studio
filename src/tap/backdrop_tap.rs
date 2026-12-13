@@ -281,6 +281,7 @@ extern "system" {
     fn HeapAlloc(heap: *mut c_void, flags: u32, bytes: usize) -> *mut c_void;
     fn HeapFree(heap: *mut c_void, flags: u32, mem: *mut c_void) -> i32;
     fn GetCurrentProcessId() -> u32;
+    fn GetTickCount64() -> u64;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
     fn CreateThread(
         sa: *mut c_void,
@@ -468,6 +469,13 @@ pub struct SharedBackdropState {
     // Windows Settings overrides: zero means inherit Start background.
     pub settings_tint_argb: AtomicU32, // 224
     pub settings_transparency: AtomicU32, // 228
+    // A Start activation can require a new composition brush at unchanged settings.
+    pub start_refresh: AtomicU32,          // 232 (controller request)
+    pub start_confirmed: AtomicU32,        // 236 (last verified request)
+    pub start_main_level: AtomicU32,       // 240 (0 missing, 1..101 verified percent + 1)
+    pub start_pinned_level: AtomicU32,     // 244
+    pub start_folder_level: AtomicU32,     // 248
+    pub start_checks: AtomicU32,           // 252 (main brush readbacks)
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -2248,6 +2256,8 @@ struct TrackedTarget {
     applied_transparency: u32,
     applied_tint: u32,
     applied_border_argb: u32,
+    start_refresh: u32,
+    verified: bool,
 }
 
 impl TrackedTarget {
@@ -2274,6 +2284,8 @@ impl TrackedTarget {
             applied_transparency: 0,
             applied_tint: 0,
             applied_border_argb: 0,
+            start_refresh: 0,
+            verified: false,
         }
     }
 
@@ -2312,6 +2324,8 @@ struct TargetSnapshot {
     applied_transparency: u32,
     applied_tint: u32,
     applied_border_argb: u32,
+    start_refresh: u32,
+    verified: bool,
 }
 
 impl TargetSnapshot {
@@ -2353,7 +2367,7 @@ struct TapEngine {
     update_event: *mut c_void,
     stop_event: *mut c_void,
     worker_thread: *mut c_void,
-    cached_settings: BackdropSettings,
+    start_layout_dirty: AtomicU32,
     shutting_down: AtomicU32,
 }
 
@@ -2381,7 +2395,7 @@ impl TapEngine {
         (*engine).nodes = nodes;
         (*engine).explorer_mgr = exp_mgr;
         (*engine).api = load_winrt_api();
-        (*engine).cached_settings = BackdropSettings::default_native();
+        (*engine).start_layout_dirty = AtomicU32::new(0);
 
         if !site.is_null() {
             com_add_ref(site);
@@ -2411,7 +2425,6 @@ impl TapEngine {
                 s.diag_init_flags.store(flags, Ordering::Release);
             }
         }
-        (*engine).read_shared_settings();
         engine
     }
 
@@ -2518,7 +2531,7 @@ impl TapEngine {
         }
     }
 
-    unsafe fn read_shared_settings(&mut self) -> BackdropSettings {
+    unsafe fn read_shared_settings(&self) -> BackdropSettings {
         if self.shutting_down.load(Ordering::Acquire) != 0 {
             return BackdropSettings::default_native();
         }
@@ -2556,10 +2569,9 @@ impl TapEngine {
                 settings_tint_argb: s.settings_tint_argb.load(Ordering::Acquire),
                 settings_transparency,
             };
-            self.cached_settings = cfg;
             cfg
         } else {
-            self.cached_settings
+            BackdropSettings::default_native()
         }
     }
 
@@ -2572,17 +2584,45 @@ impl TapEngine {
         }
     }
 
+    unsafe fn mark_start_layout(&self) {
+        if self.host_kind == HOST_START_MENU && self.start_layout_dirty.swap(1, Ordering::AcqRel) == 0
+            && !self.update_event.is_null() {
+            SetEvent(self.update_event);
+        }
+    }
+
+    unsafe fn locked_target_count(&mut self) -> u32 {
+        AcquireSRWLockExclusive(&mut self.lock);
+        let count = self.update_target_counts();
+        ReleaseSRWLockExclusive(&mut self.lock);
+        count
+    }
+
+    // Caller owns the target lock.
     unsafe fn update_target_counts(&self) -> u32 {
         let mut fills = 0u32;
         let mut strokes = 0u32;
         let mut shell_cnt = 0u32;
         let mut pinned = 0u32;
         let mut folders = 0u32;
+        let mut levels = [0u32; 3];
+        let mut confirmed = 0;
+        let mut overlay_ready = true;
         for t in self.targets.iter() {
             if t.active {
                 if t.kind == TARGET_KIND_FILL { fills += 1; }
                 else if t.kind == TARGET_KIND_STROKE { strokes += 1; }
                 else { shell_cnt += 1; }
+                if t.kind == TARGET_KIND_SHELL_CLEAR && !t.verified { overlay_ready = false; }
+                if t.verified && t.fill_overridden {
+                    let level = t.applied_transparency + 1;
+                    match t.kind {
+                        TARGET_KIND_SHELL_BACKDROP => { levels[0] = level; confirmed = t.start_refresh; }
+                        TARGET_KIND_START_PINNED => levels[1] = level,
+                        TARGET_KIND_START_FOLDER => levels[2] = level,
+                        _ => {}
+                    }
+                }
                 if t.fill_overridden {
                     if t.kind == TARGET_KIND_START_PINNED { pinned += 1; }
                     if t.kind == TARGET_KIND_START_FOLDER { folders += 1; }
@@ -2600,6 +2640,15 @@ impl TapEngine {
                     s.start_tracked_count.store(shell_cnt, Ordering::Release);
                     s.start_pinned_panels.store(pinned, Ordering::Release);
                     s.start_folder_panels.store(folders, Ordering::Release);
+                    s.start_main_level.store(levels[0], Ordering::Release);
+                    s.start_pinned_level.store(levels[1], Ordering::Release);
+                    s.start_folder_level.store(levels[2], Ordering::Release);
+                    let ready = overlay_ready && levels[0] == s.shell_transparency.load(Ordering::Acquire) + 1
+                        && confirmed == s.start_refresh.load(Ordering::Acquire);
+                    if ready { s.start_confirmed.store(confirmed, Ordering::Release); }
+                    if self.shutting_down.load(Ordering::Acquire) == 0 && s.enable_start_menu.load(Ordering::Acquire) != 0 {
+                        self.write_host_state(if ready { TAP_STATE_APPLIED } else { TAP_STATE_WATCHING });
+                    }
                 }
                 HOST_SYSTEM_SETTINGS => {
                     s.settings_tracked_count.store(shell_cnt, Ordering::Release);
@@ -2726,6 +2775,8 @@ impl TapEngine {
                     applied_transparency: t.applied_transparency,
                     applied_tint: t.applied_tint,
                     applied_border_argb: t.applied_border_argb,
+                    start_refresh: t.start_refresh,
+                    verified: t.verified,
                 });
                 break;
             }
@@ -2768,6 +2819,9 @@ impl TapEngine {
         } else {
             settings.taskbar_enabled
         };
+        let check_start = self.host_kind == HOST_START_MENU && !self.shared_view.is_null();
+        let request = if check_start { (*self.shared_view).start_refresh.load(Ordering::Acquire) } else { 0 };
+        let mut verified = false;
         let active_trans = settings.target_transparency(self.host_kind, snap.kind);
         let active_mode = settings.target_mode(snap.kind, active_trans);
         let active_tint = settings.target_tint(self.host_kind, snap.kind);
@@ -2898,11 +2952,13 @@ impl TapEngine {
                 let brush_still_matches = snap.fill_overridden
                     && !snap.applied_brush.is_null()
                     && current_fill == snap.applied_brush
+                    && snap.start_refresh == request
                     && snap.applied_mode == active_mode
                     && snap.applied_transparency == active_trans
                     && snap.applied_tint == active_tint;
                 if !current_fill.is_null() { com_release(current_fill); }
 
+                verified = check_start && brush_still_matches;
                 if !brush_still_matches {
                     let color = WinColor::tint(active_tint, active_trans);
                     let brush = if active_mode == MODE_FROSTED {
@@ -2922,6 +2978,13 @@ impl TapEngine {
                             new_fill_overridden = true;
                             new_applied_brush = brush;
                             applied_brush_updated = true;
+                            if check_start {
+                                // A template can replace the local fill even after a successful setter.
+                                let mut actual = null_mut();
+                                verified = iface_get_bg_brush(snap.brush_iface_kind, snap.brush_iface, &mut actual) >= 0
+                                    && actual == brush;
+                                com_release(actual);
+                            }
                         } else {
                             self.record_hresult(hr);
                             com_release(brush);
@@ -2999,6 +3062,9 @@ impl TapEngine {
             }
         }
 
+        if check_start && snap.kind == TARGET_KIND_SHELL_BACKDROP && active_enabled {
+            (*self.shared_view).start_checks.fetch_add(1, Ordering::Relaxed);
+        }
         let mut orphan_orig = if original_fill_updated { new_original_fill } else { null_mut() };
         let mut orphan_brush = if applied_brush_updated { new_applied_brush } else { null_mut() };
         let mut orphan_orig_st = if original_stroke_updated { new_original_stroke } else { null_mut() };
@@ -3006,7 +3072,9 @@ impl TapEngine {
 
         AcquireSRWLockExclusive(&mut self.lock);
         for t in self.targets.iter_mut() {
-            if t.active && t.handle == handle {
+            if t.active && t.handle == handle && t.ui_element == snap.ui_element {
+                t.verified = verified;
+                if verified { t.start_refresh = request; }
                 t.fill_overridden = new_fill_overridden;
                 t.had_local_fill = new_had_local_fill;
                 t.stroke_overridden = new_stroke_overridden;
@@ -3039,8 +3107,8 @@ impl TapEngine {
                 break;
             }
         }
-        if matches!(snap.kind, TARGET_KIND_START_PINNED | TARGET_KIND_START_FOLDER)
-            && snap.fill_overridden != new_fill_overridden
+        if check_start && (snap.verified != verified || applied_brush_updated
+            || snap.fill_overridden != new_fill_overridden)
         {
             self.update_target_counts();
         }
@@ -3127,7 +3195,11 @@ impl TapEngine {
     unsafe fn apply_all_on_this_dispatcher(&mut self, disp: *mut c_void, settings: BackdropSettings) {
         // A queued slider update may reach the UI after shutdown has begun.
         let retiring = self.shutting_down.load(Ordering::Acquire) != 0;
-        let settings = if retiring { BackdropSettings::default_native() } else { settings };
+        // Queued work can resume after the menu was suspended. Do not replay
+        // an out-of-date slider value over what is currently linked to General.
+        let settings = if retiring { BackdropSettings::default_native() }
+            else if self.host_kind == HOST_START_MENU { self.read_shared_settings() }
+            else { settings };
         let mut handles: [u64; MAX_TARGETS] = [0; MAX_TARGETS];
         let mut count = 0usize;
 
@@ -3256,6 +3328,9 @@ impl TapEngine {
                         already_tracked = true;
                         break;
                     }
+                }
+                if already_tracked && matches!(candidate_kind, TARGET_KIND_SHELL_BACKDROP | TARGET_KIND_SHELL_CLEAR) {
+                    self.mark_start_layout();
                 }
                 if !already_tracked {
                     let mut cslot = None;
@@ -3473,6 +3548,8 @@ impl TapEngine {
                 applied_transparency: 0,
                 applied_tint: 0,
                 applied_border_argb: 0,
+                start_refresh: 0,
+                verified: false,
             };
             inserted = true;
             self.update_target_counts();
@@ -3492,6 +3569,7 @@ impl TapEngine {
         }
 
         if self.host_xaml_enabled(settings) {
+            self.mark_start_layout();
             let mut has_access: u8 = 0;
             if disp.is_null() || (disp_has_thread_access(disp, &mut has_access) >= 0 && has_access != 0) {
                 self.apply_to_target_on_ui_thread(target_handle, settings);
@@ -3506,6 +3584,42 @@ impl TapEngine {
 // ============================================================================
 // Worker Thread
 // ============================================================================
+
+// Keep follow-up work bounded. First layout and the opening animation can
+// both replace brushes, even without any change in the setting values.
+#[derive(Default)]
+struct StartRefresh {
+    revision: u32,
+    next_at: u64,
+    final_check: bool,
+}
+
+impl StartRefresh {
+    fn poll(&mut self, now: u64, enabled: bool, revision: u32, changed: bool, layout: bool) -> bool {
+        let activated = self.revision != revision;
+        self.revision = revision;
+        if !enabled {
+            self.next_at = 0;
+            return false;
+        }
+        if activated || changed || layout {
+            self.next_at = now + 165;
+            self.final_check = false;
+            return activated || changed;
+        }
+        if self.next_at != 0 && now >= self.next_at {
+            self.next_at = if self.final_check { 0 } else { now + 600 };
+            self.final_check = true;
+            return true;
+        }
+        false
+    }
+
+    fn wait(&self, now: u64, default_wait: u32) -> u32 {
+        if self.next_at == 0 { default_wait }
+        else { self.next_at.saturating_sub(now).min(default_wait as u64) as u32 }
+    }
+}
 
 extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
     unsafe {
@@ -3549,6 +3663,8 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
         if !watcher_init.is_null() { com_release(watcher_init); }
         if !vts_init.is_null() { com_release(vts_init); }
 
+        let is_start = (*engine).host_kind == HOST_START_MENU;
+        let mut start_refresh = StartRefresh::default();
         let mut last_seq = 0u32;
         let mut last_settings = BackdropSettings::default_native();
         let mut host_proc: *mut c_void = null_mut();
@@ -3578,14 +3694,26 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
                 if s.shutdown.load(Ordering::Acquire) != 0 { break; }
 
                 let seq = s.command_seq.load(Ordering::Acquire);
-                if seq != last_seq {
+                if is_start {
+                    let changed = seq != last_seq;
+                    let settings = if changed { (*engine).read_shared_settings() } else { last_settings };
+                    let layout = (*engine).start_layout_dirty.swap(0, Ordering::AcqRel) != 0;
+                    let refresh = changed && (last_seq == 0 || settings == last_settings || !settings.same_start(&last_settings));
+                    let apply = start_refresh.poll(GetTickCount64(), settings.shell_start_enabled,
+                        s.start_refresh.load(Ordering::Acquire), refresh, layout);
+                    if apply || (!settings.shell_start_enabled && last_settings.shell_start_enabled) {
+                        TapEngine::dispatch_apply_all(engine, settings, 300);
+                        (*engine).locked_target_count();
+                    }
+                    last_settings = settings;
+                    last_seq = seq;
+                } else if seq != last_seq {
                     let settings = (*engine).read_shared_settings();
                     // Only wake this host's XAML dispatcher when settings affecting it changed,
                     // or on explicit reapplication (last_seq == 0 or identical forced refresh).
                     let should_dispatch = match (*engine).host_kind {
                         HOST_FOLDERS => false,
                         HOST_EXPLORER => last_seq == 0 || settings == last_settings || !settings.same_taskbar(&last_settings),
-                        HOST_START_MENU => last_seq == 0 || settings == last_settings || !settings.same_start(&last_settings),
                         HOST_SYSTEM_SETTINGS => last_seq == 0 || settings == last_settings || !settings.same_settings(&last_settings),
                         _ => false,
                     };
@@ -3601,7 +3729,7 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
                     if (*engine).host_kind == HOST_EXPLORER {
                         s.applied_seq.store(seq, Ordering::Release);
                     }
-                    if (*engine).update_target_counts() > 0 {
+                    if (*engine).locked_target_count() > 0 {
                         (*engine).write_host_state(TAP_STATE_APPLIED);
                     }
                 }
@@ -3635,7 +3763,7 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
             let wait_ms = if !host_proc.is_null() {
                 if (*engine).is_real_explorer_exe && last_settings.shell_explorer_enabled {
                     750
-                } else if (*engine).read_host_state() == TAP_STATE_WATCHING {
+                } else if !is_start && (*engine).read_host_state() == TAP_STATE_WATCHING {
                     500
                 } else {
                     0xFFFFFFFF
@@ -3644,6 +3772,7 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
                 1000
             };
 
+            let wait_ms = if is_start { start_refresh.wait(GetTickCount64(), wait_ms) } else { wait_ms };
             let wait = WaitForMultipleObjects(count, handles.as_ptr(), 0, wait_ms);
             if wait == WAIT_OBJECT_0 && !(*engine).stop_event.is_null() {
                 break;
@@ -3680,10 +3809,10 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
                     }
 
                     let seq = s.command_seq.load(Ordering::Acquire);
-                    if seq == last_seq
+                    if !is_start && seq == last_seq
                         && (*engine).host_xaml_enabled(settings)
                         && (*engine).read_host_state() == TAP_STATE_WATCHING
-                        && (*engine).update_target_counts() > 0
+                        && (*engine).locked_target_count() > 0
                     {
                         TapEngine::dispatch_apply_all(engine, settings, 250);
                         (*engine).write_host_state(TAP_STATE_APPLIED);

@@ -89,7 +89,11 @@ fn shared_sliders_keep_the_managed_layout_and_legacy_defaults() {
     assert_eq!(offset_of!(SharedBackdropState, start_folder_transparency), 220);
     assert_eq!(offset_of!(SharedBackdropState, settings_tint_argb), 224);
     assert_eq!(offset_of!(SharedBackdropState, settings_transparency), 228);
-    assert_eq!(size_of::<SharedBackdropState>(), 232);
+    assert_eq!(offset_of!(SharedBackdropState, start_refresh), 232);
+    assert_eq!(offset_of!(SharedBackdropState, start_confirmed), 236);
+    assert_eq!(offset_of!(SharedBackdropState, start_main_level), 240);
+    assert_eq!(offset_of!(SharedBackdropState, start_checks), 252);
+    assert_eq!(size_of::<SharedBackdropState>(), 256);
 
     // Local storage only. No shell connection or background worker.
     let mut shared: SharedBackdropState = unsafe { zeroed() };
@@ -168,6 +172,13 @@ fn independent_regions_support_per_surface_colors_and_transparencies() {
         let percent = s.target_transparency(host, kind);
         let color = WinColor::tint(s.target_tint(host, kind), percent);
         assert_eq!((color.r, color.g, color.b, color.a), (rgb.0, rgb.1, rgb.2, alpha));
+    }
+    for percent in 0..=100 {
+        s.start_folder_transparency = percent;
+        s.start_folder_tint_argb = 0xFF103000 + percent;
+        assert_eq!(s.target_transparency(HOST_START_MENU, TARGET_KIND_START_FOLDER), percent);
+        assert_eq!(s.target_tint(HOST_START_MENU, TARGET_KIND_START_FOLDER), 0xFF103000 + percent);
+        assert!(ExplorerStyle::from_settings(s) == explorer);
     }
     s.shell_transparency = 100;
     assert!(ExplorerStyle::from_settings(s) == explorer);

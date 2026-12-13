@@ -144,6 +144,51 @@ namespace TaskbarStudio
         }
 
         private readonly SecondaryHost startHost = new SecondaryHost(132);
+        private IntPtr startWindow;
+        private IntPtr visibleStartWindow;
+
+        // Windows can keep the Start window visible but cloaked, and can give
+        // focus to another process while Start is open. Track the window itself.
+        internal void CheckStartVisibility()
+        {
+            if (disposed || !settingsPublished || !OwnsSharedIpc() || ReadInt(120) == 0) return;
+            uint pid = unchecked((uint)ReadInt(132));
+            int state = ReadInt(136);
+            if (pid == 0 || state < 1 || state > 3)
+            {
+                startWindow = visibleStartWindow = IntPtr.Zero;
+                return;
+            }
+
+            uint owner;
+            if (startWindow == IntPtr.Zero || Native.GetWindowThreadProcessId(startWindow, out owner) == 0 || owner != pid)
+            {
+                visibleStartWindow = IntPtr.Zero;
+                startWindow = IntPtr.Zero;
+                while ((startWindow = Native.FindWindowEx(IntPtr.Zero, startWindow, "Windows.UI.Core.CoreWindow", null)) != IntPtr.Zero)
+                {
+                    if (Native.GetWindowThreadProcessId(startWindow, out owner) != 0 && owner == pid) break;
+                }
+            }
+            bool visible = startWindow != IntPtr.Zero && Native.IsWindowVisible(startWindow) && !Native.IsWindowCloaked(startWindow);
+            ObserveStartWindow(visible ? startWindow : IntPtr.Zero);
+        }
+
+        internal void ObserveStartWindow(IntPtr visibleWindow)
+        {
+            if (visibleStartWindow == visibleWindow) return;
+            visibleStartWindow = visibleWindow;
+            if (visibleWindow != IntPtr.Zero) RequestStartRefresh();
+        }
+
+        // A layout change can require a fresh brush with exactly the same color
+        // and percentage. Signal Start alone, independent of the settings sequence.
+        internal void RequestStartRefresh()
+        {
+            if (disposed || !settingsPublished || !OwnsSharedIpc() || ReadInt(60) != 0 || ReadInt(120) == 0) return;
+            WriteInt(232, unchecked(ReadInt(232) + 1));
+            SignalEvent(ref startHost.UpdateEvent);
+        }
         private readonly SecondaryHost settingsHost = new SecondaryHost(144);
         private readonly SecondaryHost folderHost = new SecondaryHost(184);
         private static readonly string WindowsExplorer = Path.Combine(
@@ -277,6 +322,8 @@ namespace TaskbarStudio
 
             if (shell.StartMenu)
                 EnsureSecondaryHostAttached(startHost, 0, now, forceRefresh);
+            else
+                startWindow = visibleStartWindow = IntPtr.Zero;
             if (shell.WindowsSettings && activeSettingsPid != 0)
                 EnsureSecondaryHostAttached(settingsHost, activeSettingsPid, now, forceRefresh);
             if (shell.FileExplorer && explorerPid != 0)
@@ -1078,6 +1125,7 @@ namespace TaskbarStudio
             WriteInt(184, 0);
             WriteInt(188, 0);
             WriteInt(192, 0);
+            for (int offset = 232; offset <= 252; offset += 4) WriteInt(offset, 0);
             return true;
         }
 

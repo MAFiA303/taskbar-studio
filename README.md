@@ -31,7 +31,7 @@ Turn on **Start menu** to style three separate Start areas—each with its own i
 
 - **Background**: Main frosted acrylic backdrop and outer edges (links to General).
 - **Pinned apps**: The pinned apps panel inside Start (defaults to an opaque darker contrast shade of Start’s color; unlink either control for any custom color or transparency).
-- **Open folders**: Expanded Start folder popups (defaults to an opaque darker contrast shade of Start’s color; unlink either control for any custom color or transparency).
+- **Start menu folders** controls expanded folders of pinned apps. Its transparency defaults to 0%. Linking it follows the Start background. File Explorer has its own controls.
 
 ## Windows Settings
 

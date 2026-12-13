@@ -400,6 +400,49 @@ namespace TaskbarStudio
             showState(active, defaultColorState);
             Check(start.Value == 53 && files.Value == 53 && settingsSlider.Value == 53 && taskbarLevel.Value == 50 && general.Value == 53,
                 "Snapshot values must map onto all five tabs.");
+            Func<int, int> interrupted = slot => slot == 5 ? -1 : 0x123456;
+            MethodInfo loadColors = typeof(Studio).GetMethod("LoadColorsFromHost", Instance);
+            Func<int, int> complete = slot => 0x123456;
+            Func<bool> current = () => true;
+            Func<bool> stale = () => false;
+            Check(!(bool)loadColors.Invoke(studio, new object[] { interrupted, current })
+                && !(bool)loadColors.Invoke(studio, new object[] { complete, stale })
+                && surfaceColors[2] == 0xB3154D && paletteColors[0] == 0xDF2B68,
+                "A missed folder color read must leave the entire previous palette intact for retry.");
+            var originalColors = (int[])surfaceColors.Clone();
+            var originalPalette = (int[])paletteColors.Clone();
+            Check((bool)loadColors.Invoke(studio, new object[] { complete, current })
+                && surfaceColors[5] == 0x123456 && paletteColors[0] == 0x123456
+                && ((TextBox)window.FindName("Hex")).Text == "#123456",
+                "A complete retry must refresh the linked preview and all palette slots.");
+            originalColors.CopyTo(surfaceColors, 0);
+            originalPalette.CopyTo(paletteColors, 0);
+            ((TextBox)window.FindName("Hex")).Text = "#B3154D";
+            set("pendingSlider", startFolders);
+            startFolders.Value = 37;
+            timer.Start();
+            showState(-1, -1);
+            Check(timer.IsEnabled && startFolders.Value == 37,
+                "A timed-out poll must not discard the last Start folder drag.");
+            showState(active, -1);
+            Check(startFolders.Value == 37 && !startFolders.IsEnabled,
+                "A partial snapshot must not allow edits with stale panel links.");
+            timer.Stop();
+            set("pendingSlider", null);
+            showState(active, defaultColorState);
+            var startIcon = (System.Windows.Shapes.Path)window.FindName("StartIcon");
+            Check(startIcon.Data == (Geometry)window.FindResource("Detached"),
+                "Zero percent is still an independent Start folder or pinned setting.");
+            for (int percent = 0; percent <= 100; percent++)
+            {
+                showState(active, defaultColorState | ((long)percent << 8));
+                tabs.SelectedIndex = 3;
+                tabs.SelectedIndex = 2;
+                Check(startFolders.Value == percent && files.Value == 53 && start.Value == 53
+                    && settingsSlider.Value == 53 && startPinned.Value == 0 && taskbarLevel.Value == 50,
+                    "Start folder edits must stay isolated when switching to Explorer.");
+            }
+            showState(active, defaultColorState);
             showState(active | StudioMessages.ExplorerHighContrast, defaultColorState);
             Check(status.Text.Contains("contrast") && explorer.IsChecked == true
                 && ((FrameworkElement)window.FindName("ExplorerControls")).Visibility == Visibility.Collapsed, "High contrast should pause Explorer.");
@@ -531,6 +574,22 @@ namespace TaskbarStudio
                     "All per-surface colors and transparencies must map to their exact shared-memory offsets.");
                 Check(read(104) == 42 && read(164) == 0 && read(168) == 57 && read(172) == 0 && read(176) == 0,
                     "Retired fields must stay zeroed.");
+                IntPtr startWindow = new IntPtr(123);
+                host.ObserveStartWindow(IntPtr.Zero);
+                Check(read(232) == 0, "A cloaked Start window must stay idle.");
+                host.ObserveStartWindow(startWindow);
+                for (int tick = 0; tick < 10; tick++) host.ObserveStartWindow(startWindow);
+                Check(read(232) == 1 && read(16) == sequence && read(104) == 42,
+                    "Opening Start must refresh once without touching any settings or other surfaces.");
+                host.ObserveStartWindow(IntPtr.Zero);
+                host.ObserveStartWindow(startWindow);
+                Check(read(232) == 2, "Reopening the same Start window must refresh at an unchanged percentage.");
+                host.ObserveStartWindow(new IntPtr(124));
+                Check(read(232) == 3, "Replacing a visible Start window must refresh the new window.");
+                write(120, 0);
+                host.RequestStartRefresh();
+                Check(read(232) == 3, "A disabled Start surface must not receive activation refreshes.");
+                write(120, 1);
                 for (int tick = 0; tick < 20; tick++)
                 {
                     int heartbeat = read(96);
@@ -579,6 +638,13 @@ namespace TaskbarStudio
                     Check(Publish(host, shell) && read(104) == percent, "Start must preserve the legacy percentage encoding.");
                     shell.ExplorerTransparency = percent;
                     Check(Publish(host, shell) && read(168) == percent + 1, "Explorer must reserve zero for legacy hosts.");
+                    shell.StartFoldersTransparency = 100 - percent;
+                    shell.StartFoldersCustomColor = true;
+                    shell.StartFoldersColorRgb = 0x223300 + percent;
+                    Check(Publish(host, shell) && read(220) == 101 - percent
+                        && read(212) == unchecked((int)0xFF223300) + percent
+                        && read(168) == percent + 1 && read(204) == unchecked((int)0xFF1F8B4C),
+                        "Start folder edits must never change Explorer glass.");
                     shell.SettingsTransparency = percent;
                     Check(Publish(host, shell) && read(228) == percent + 1, "Settings must reserve zero for legacy hosts.");
                     Check(read(172) == 0 && read(176) == 0, "Old region overrides must stay disabled.");

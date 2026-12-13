@@ -117,3 +117,64 @@ fn diagnostics_count_only_active_start_panels_with_applied_brushes() {
     assert_eq!(shared.start_pinned_panels.load(Ordering::Acquire), 0);
     assert_eq!(shared.start_folder_panels.load(Ordering::Acquire), 1);
 }
+
+#[test]
+fn start_reopens_at_the_same_value_without_an_idle_timer() {
+    let mut plan = StartRefresh::default();
+    assert!(plan.poll(0, true, 1, true, false));
+    assert_eq!(plan.wait(10, u32::MAX), 155);
+    assert!(!plan.poll(100, true, 1, false, false));
+    assert!(plan.poll(165, true, 1, false, false));
+    assert!(plan.poll(765, true, 1, false, false));
+    assert_eq!(plan.wait(950, u32::MAX), u32::MAX);
+    // No change to color or opacity. A new activation still refreshes the brush.
+    assert!(plan.poll(1000, true, 2, false, false));
+    assert!(!plan.poll(1040, true, 2, false, true));
+    assert_eq!(plan.wait(1040, 1000), 165);
+    assert!(plan.poll(1205, true, 2, false, false));
+    assert!(!plan.poll(1206, false, 2, true, false));
+    assert_eq!(plan.wait(1400, u32::MAX), u32::MAX);
+}
+
+#[test]
+fn start_waits_for_the_main_brush_and_overlay_even_if_other_panels_are_ready() {
+    let mut s: SharedBackdropState = unsafe { zeroed() };
+    let mut engine: TapEngine = unsafe { zeroed() };
+    engine.shared_view = &mut s;
+    engine.host_kind = HOST_START_MENU;
+    s.enable_start_menu.store(1, Ordering::Release);
+    s.shell_transparency.store(53, Ordering::Release);
+    s.start_refresh.store(5, Ordering::Release);
+    for (i, kind) in [TARGET_KIND_START_PINNED, TARGET_KIND_START_FOLDER, TARGET_KIND_SHELL_BACKDROP, TARGET_KIND_SHELL_CLEAR].into_iter().enumerate() {
+        let t = &mut engine.targets[i];
+        t.kind = kind;
+        t.active = true;
+        t.start_refresh = 5;
+        t.applied_transparency = [20,0,53,100][i];
+        t.fill_overridden = true;
+        t.verified = i < 2;
+    }
+    unsafe { engine.locked_target_count(); }
+    assert_eq!(s.start_tap_state.load(Ordering::Acquire), TAP_STATE_WATCHING);
+    assert_eq!(s.start_pinned_level.load(Ordering::Acquire), 21);
+    assert_eq!(s.start_folder_level.load(Ordering::Acquire), 1);
+    assert_eq!(s.start_main_level.load(Ordering::Acquire), 0);
+    engine.targets[2].verified = true;
+    unsafe { engine.locked_target_count(); }
+    assert_eq!(s.start_tap_state.load(Ordering::Acquire), TAP_STATE_WATCHING);
+    engine.targets[3].verified = true;
+    unsafe { engine.locked_target_count(); }
+    assert_eq!(s.start_tap_state.load(Ordering::Acquire), TAP_STATE_APPLIED);
+    assert_eq!(s.start_confirmed.load(Ordering::Acquire), 5);
+    assert_eq!(s.start_main_level.load(Ordering::Acquire), 54);
+    s.start_refresh.store(6, Ordering::Release);
+    unsafe { engine.locked_target_count(); }
+    assert_eq!(s.start_tap_state.load(Ordering::Acquire), TAP_STATE_WATCHING);
+    engine.targets[2].start_refresh = 6;
+    engine.targets[3].start_refresh = 6;
+    unsafe { engine.locked_target_count(); }
+    assert_eq!(s.start_confirmed.load(Ordering::Acquire), 6);
+    engine.targets[2].active = false;
+    unsafe { engine.locked_target_count(); }
+    assert_eq!(s.start_tap_state.load(Ordering::Acquire), TAP_STATE_WATCHING);
+}

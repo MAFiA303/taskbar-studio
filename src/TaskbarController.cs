@@ -339,6 +339,7 @@ namespace TaskbarStudio
         internal const int BackdropTimerId = 3;
         internal const int SaveTimerId = 5;
         internal const int OverlayTimerId = 6;
+        private const int StartVisibilityTimerId = 7;
 
         private readonly string settingsPath;
         private readonly ThemeStore theme = new ThemeStore(Registry.CurrentUser, Path.Combine(LocalFiles.Folder, "theme-backup.xml"));
@@ -351,6 +352,7 @@ namespace TaskbarStudio
         private readonly Win32Timer backdropTimer = new Win32Timer(BackdropTimerId, 1500);
         private readonly Win32Timer saveTimer = new Win32Timer(SaveTimerId, 300);
         private readonly Win32Timer overlayTimer = new Win32Timer(OverlayTimerId, 250);
+        private readonly Win32Timer startVisibilityTimer = new Win32Timer(StartVisibilityTimerId, 200);
         private readonly Func<TaskbarLayout> measureLayoutDelegate = TaskbarLayout.Measure;
         private TaskbarLayout measuredLayout;
         private bool measuring;
@@ -442,6 +444,7 @@ namespace TaskbarStudio
             backdropTimer.Bind(hostWindow);
             saveTimer.Bind(hostWindow);
             overlayTimer.Bind(hostWindow);
+            startVisibilityTimer.Bind(hostWindow);
 
             // Clean up any legacy WS_EX_LAYERED alpha left by older versions so icons are 100% crisp.
             TaskbarOpacity.Restore();
@@ -464,6 +467,7 @@ namespace TaskbarStudio
                 case BackdropTimerId: RefreshBackdrop(false); break;
                 case SaveTimerId: SavePendingSettings(); break;
                 case OverlayTimerId: RefreshOverlay(); break;
+                case StartVisibilityTimerId: if (ThemeStartMenu) backdrop.CheckStartVisibility(); break;
             }
         }
 
@@ -583,6 +587,8 @@ namespace TaskbarStudio
             GlassSurface links = levels.Linked;
             bool hadBackdrop = NeedsBackdrop;
             levels.Set(command, value);
+            bool startLink = command == StudioCommand.SetTransparencyLink
+                && (((GlassSurface)value & (GlassSurface.Start | GlassSurface.StartPinned | GlassSurface.StartFolders)) != 0);
             if (command == StudioCommand.SetTransparency || (links & GlassSurface.Taskbar) != (levels.Linked & GlassSurface.Taskbar))
                 restoreGeneralAfterClear = false;
             if (Transparency != bar)
@@ -597,6 +603,7 @@ namespace TaskbarStudio
                 if (NeedsAnyShellTheme && !backdrop.TryUpdateShellAppearance(ShellConfig())) RefreshBackdrop(false);
             }
             else if (links == levels.Linked && general == GeneralTransparency) return;
+            if (startLink && ThemeStartMenu) backdrop.RequestStartRefresh();
             ScheduleSave();
         }
 
@@ -662,6 +669,12 @@ namespace TaskbarStudio
             if (NeedsBackdrop || NeedsAnyShellTheme) RefreshBackdrop(true);
             if (OverlayTaskbar) RefreshOverlay();
             KickCompactRefresh();
+        }
+
+        internal void OnResume()
+        {
+            OnThemeChanged();
+            if (ThemeStartMenu) backdrop.RequestStartRefresh();
         }
 
         internal void OnTaskbarCreated()
@@ -749,6 +762,7 @@ namespace TaskbarStudio
             backdrop.Apply(needs, BackdropMode.Frosted, Transparency, false, colors.Taskbar, shell, force);
             backdrop.RefreshStatus();
 
+            startVisibilityTimer.IsEnabled = ThemeStartMenu;
             backdropTimer.IsEnabled = needs || needsShell || backdrop.Status == BackdropStatus.Connecting || backdrop.Status == BackdropStatus.Unavailable;
         }
 
@@ -802,6 +816,7 @@ namespace TaskbarStudio
             compactTimer.Stop();
             revealTimer.Stop();
             backdropTimer.Stop();
+            startVisibilityTimer.Stop();
             try
             {
                 recovery.EndRecovery(true);
@@ -971,6 +986,7 @@ namespace TaskbarStudio
             compactTimer.Stop();
             revealTimer.Stop();
             backdropTimer.Stop();
+            startVisibilityTimer.Stop();
             overlayTimer.Stop();
             if (saveTimer.IsEnabled) SavePendingSettings();
             OverlayTaskbar = false;

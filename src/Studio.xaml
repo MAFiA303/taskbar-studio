@@ -808,7 +808,7 @@
                                         </Grid>
 
                                         <Border Background="#2B2831" Height="1" Margin="0,8,0,8" />
-                                        <TextBlock Text="Open folders" Style="{StaticResource SubTitle}" Margin="0,0,0,4" />
+                                        <TextBlock Text="Start menu folders" Style="{StaticResource SubTitle}" Margin="0,0,0,4" />
                                         <Grid x:Name="StartFoldersRow" Margin="0,0,0,5">
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="106" /><ColumnDefinition />

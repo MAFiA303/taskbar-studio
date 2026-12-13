@@ -270,7 +270,7 @@ namespace TaskbarStudio
                 case GlassSurface.Explorer: return "File Explorer";
                 case GlassSurface.Start: return "Start background";
                 case GlassSurface.StartPinned: return "Start: Pinned apps";
-                case GlassSurface.StartFolders: return "Start: Open folders";
+                case GlassSurface.StartFolders: return "Start menu folders";
                 case GlassSurface.Settings: return "Windows Settings";
                 default: return "Windows accent";
             }
@@ -350,8 +350,6 @@ namespace TaskbarStudio
             BackdropStatus bStatus = BackdropStatus.Inactive;
             if (backdropState >= 0)
             {
-                surfaceColors[0] = (int)((backdropState >> 24) & 0xFFFFFF);
-                RecalculateLinkedColors();
                 bStatus = (BackdropStatus)((backdropState >> 6) & 0x7);
                 overlayTaskbar.IsChecked = (backdropState & 0x10000) != 0;
             }
@@ -621,12 +619,8 @@ namespace TaskbarStudio
         {
             UpdateTabHeader("Taskbar", (linked & GlassSurface.Taskbar) != 0 && (linkedColors & GlassSurface.Taskbar) != 0, surfaceColors[1]);
             UpdateTabHeader("Explorer", (linked & GlassSurface.Explorer) != 0 && (linkedColors & GlassSurface.Explorer) != 0, surfaceColors[2]);
-            bool pinnedCustomTrans = (linked & GlassSurface.StartPinned) == 0 && (int)startPinnedTransparency.Value != 0;
-            bool foldersCustomTrans = (linked & GlassSurface.StartFolders) == 0 && (int)startFoldersTransparency.Value != 0;
-            bool startAllLinked = (linked & GlassSurface.Start) != 0
-                && !pinnedCustomTrans && !foldersCustomTrans
-                && (linkedColors & (GlassSurface.Start | GlassSurface.StartPinned | GlassSurface.StartFolders))
-                    == (GlassSurface.Start | GlassSurface.StartPinned | GlassSurface.StartFolders);
+            const GlassSurface startGroup = GlassSurface.Start | GlassSurface.StartPinned | GlassSurface.StartFolders;
+            bool startAllLinked = (linked & startGroup) == startGroup && (linkedColors & startGroup) == startGroup;
             UpdateTabHeader("Start", startAllLinked, surfaceColors[3]);
             UpdateTabHeader("Settings", (linked & GlassSurface.Settings) != 0 && (linkedColors & GlassSurface.Settings) != 0, surfaceColors[6]);
             Find<Border>("GeneralDot").Background = CreateFrozenBrush(RgbToWpf(surfaceColors[0]));
@@ -695,9 +689,18 @@ namespace TaskbarStudio
 
         private void RefreshShellTheme(long state, long colorState)
         {
-            bool connected = state >= 0;
+            bool connected = state >= 0 && colorState >= 0;
+            int version = (int)((colorState >> 24) & 0x7FFFFFFFL);
+            if (connected && version != lastColorVersion)
+            {
+                connected = LoadColorsFromHost(slot => StudioMessages.ReadState(StudioCommand.ReadColorSlot, slot),
+                    () => StudioMessages.ReadState64(StudioCommand.ReadColorState) == colorState);
+                if (connected) lastColorVersion = version;
+            }
+            // A missed poll must not cancel a queued drag or mix two generations of controls.
+            if (!connected) state = colorState = -1;
             bool editing = connected && (state & StudioMessages.ShellRepairing) == 0;
-            if (!editing)
+            if (connected && !editing)
             {
                 shellTimer.Stop();
                 pendingSlider = null;
@@ -715,22 +718,12 @@ namespace TaskbarStudio
                     changed |= SyncSlider(explorerTransparency, state, 24);
                     changed |= SyncSlider(settingsTransparency, state, 56, 0x7F);
                 }
-                if (colorState >= 0)
+                linkedColors = (GlassSurface)((colorState >> 16) & 0x3F);
+                if (!startTransparency.IsMouseCaptureWithin && pendingSlider != startTransparency
+                    && !generalTransparency.IsMouseCaptureWithin && pendingSlider != generalTransparency)
                 {
-                    linkedColors = (GlassSurface)((colorState >> 16) & 0x3F);
-                    if (!startTransparency.IsMouseCaptureWithin && pendingSlider != startTransparency
-                        && !generalTransparency.IsMouseCaptureWithin && pendingSlider != generalTransparency)
-                    {
-                        changed |= SyncSlider(startPinnedTransparency, colorState, 0);
-                        changed |= SyncSlider(startFoldersTransparency, colorState, 8);
-                    }
-                    int version = (int)((colorState >> 24) & 0x7FFFFFFFL);
-                    if (version != lastColorVersion)
-                    {
-                        lastColorVersion = version;
-                        LoadColorsFromHost();
-                        changed = true;
-                    }
+                    changed |= SyncSlider(startPinnedTransparency, colorState, 0);
+                    changed |= SyncSlider(startFoldersTransparency, colorState, 8);
                 }
                 updatingShell = false;
             }
@@ -769,26 +762,28 @@ namespace TaskbarStudio
                 : "Glass is active in " + count + " File Explorer windows.");
         }
 
-        private void LoadColorsFromHost()
+        private bool LoadColorsFromHost(Func<int, int> readSlot, Func<bool> stillCurrent)
         {
-            for (int i = 0; i < surfaceColors.Length; i++)
+            var colors = new int[surfaceColors.Length];
+            var palette = new int[paletteColors.Length];
+            for (int i = 0; i < colors.Length; i++)
             {
-                int v = StudioMessages.ReadState(StudioCommand.ReadColorSlot, i);
-                if (v >= 0) surfaceColors[i] = v & 0xFFFFFF;
+                colors[i] = readSlot(i);
+                if (colors[i] < 0) return false;
             }
-            bool paletteChanged = false;
-            for (int i = 0; i < paletteColors.Length; i++)
+            for (int i = 0; i < palette.Length; i++)
             {
-                int v = StudioMessages.ReadState(StudioCommand.ReadColorSlot, 10 + i);
-                if (v >= 0 && paletteColors[i] != (v & 0xFFFFFF))
-                {
-                    paletteColors[i] = v & 0xFFFFFF;
-                    paletteChanged = true;
-                }
+                palette[i] = readSlot(10 + i);
+                if (palette[i] < 0) return false;
             }
-            if (paletteChanged) RefreshSwatchButtons();
+            if (!stillCurrent()) return false;
+            bool followsAccent = hex.Text.Equals(HexOf(surfaceColors[0]), StringComparison.OrdinalIgnoreCase);
+            colors.CopyTo(surfaceColors, 0);
+            palette.CopyTo(paletteColors, 0);
+            if (followsAccent) hex.Text = HexOf(colors[0]);
+            RefreshSwatchButtons();
+            return true;
         }
-
         private void SetShellStatus(string message, bool error = false)
         {
             TextBlock label = Find<TextBlock>("ShellThemeStatus");

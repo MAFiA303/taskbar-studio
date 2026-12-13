@@ -249,6 +249,10 @@ namespace TaskbarStudio
                     case QuitMessage:
                         PostQuitMessage(0);
                         return IntPtr.Zero;
+                    case 0x0218: // WM_POWERBROADCAST
+                        if (wParam.ToInt32() == 0x12 || wParam.ToInt32() == 7)
+                            controller.OnResume();
+                        break;
                     case 0x001A: // WM_SETTINGCHANGE
                     case 0x007E: // WM_DISPLAYCHANGE
                     case 0x0320: // WM_DWMCOLORIZATIONCOLORCHANGED
