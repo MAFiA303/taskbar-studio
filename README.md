@@ -5,12 +5,35 @@
 <h1 align="center">Taskbar Studio</h1>
 
 <p align="center">
-  Customize color, transparency, and layout for the Windows 11 taskbar, File Explorer, Start menu, and Windows Settings — written in pure Rust with zero runtime dependencies.
+  Customize color, transparency, and layout for the Windows 11 taskbar, File Explorer, Start menu, and Windows Settings.
 </p>
 
 <p align="center">
-  <a href="https://github.com/MAFiA303/taskbar-studio/releases">Download <code>Taskbar Studio.exe</code></a> · Portable · No installer or admin rights required
+  <img src="https://img.shields.io/badge/100%25_Pure_Rust-Zero_Dependencies-B3154D?style=flat-square" alt="100% Pure Rust" />
+  <img src="https://img.shields.io/badge/Footprint-~4_MB_RAM_%C2%B7_0%25_Idle_CPU-5C3AB8?style=flat-square" alt="Low impact: ~4 MB RAM, 0% idle CPU" />
+  <img src="https://img.shields.io/badge/Privacy-100%25_Offline_%C2%B7_No_Data_Collected-1E7E4E?style=flat-square" alt="100% Offline, No Data Collected" />
 </p>
+
+<p align="center">
+  <a href="https://github.com/MAFiA303/taskbar-studio/releases"><b>Download <code>Taskbar Studio.exe</code></b></a> · ~587 KB portable binary · No installer or admin rights required
+</p>
+
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <b>100% Pure Rust</b><br />
+      Native Win32 + Direct2D executable with zero external crates and no <code>.NET</code>, Electron, or WebView2 runtime.
+    </td>
+    <td width="33%" valign="top">
+      <b>Ultra-Low Impact</b><br />
+      ~4 MB total background RAM and 0% idle CPU. The Settings UI runs in a separate process and frees its memory when closed.
+    </td>
+    <td width="33%" valign="top">
+      <b>No Data Collected</b><br />
+      100% offline with zero network calls, telemetry, tracking, or accounts. Settings stay locally on your PC.
+    </td>
+  </tr>
+</table>
 
 <p align="center">
   <img src="docs/screenshot-general.png" width="760" alt="Taskbar Studio — General tab with live preview, palette swatches, transparency, and window split" />
