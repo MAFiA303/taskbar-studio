@@ -1,0 +1,444 @@
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+mod autohide;
+mod backdrop;
+mod background;
+mod compact;
+mod controller;
+mod d2d;
+mod overlay;
+mod palette;
+mod recovery;
+mod split;
+mod startup;
+mod studio_ui;
+mod theme;
+mod tray_menu;
+mod win32;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let code = if args.len() > 1 && args[1] == "--attach-tap" {
+        backdrop::run_attach_cli(&args[1..])
+    } else if args.len() > 1 && args[1] == recovery::ARGUMENT {
+        recovery::BackdropRecovery::run(&args[1..])
+    } else if args.iter().any(|a| a == "--settings") {
+        studio_ui::run_settings()
+    } else {
+        let minimized = args.iter().any(|a| a == startup::MINIMIZED_ARG);
+        background::run(minimized)
+    };
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::ptr::null_mut;
+
+    use crate::autohide::TaskbarPosition;
+    use crate::backdrop::{BackdropMode, BackdropStatus, ShellThemeConfig, TaskbarBackdrop};
+    use crate::background::{build_tray_menu_items, EXPLORER_HIGH_CONTRAST, SHELL_REPAIRING};
+    use crate::compact::{CompactTaskbar, TaskbarLayout};
+    use crate::controller::TaskbarController;
+    use crate::d2d::{write_bgra_png, RectF};
+    use crate::palette::{
+        GlassLevels, StudioCommand, SurfaceColors, SwatchPalette, ALL_SURFACES, SURFACE_EXPLORER,
+        SURFACE_SETTINGS, SURFACE_START, SURFACE_START_FOLDERS, SURFACE_START_PINNED,
+        SURFACE_TASKBAR,
+    };
+    use crate::studio_ui::{render_offscreen_bgra, HitId, PopupMode, SliderId, StudioState};
+    use crate::tray_menu::{self, TrayMenuLayout};
+    use crate::win32::{
+        get_window_pid, utf16, CreateRectRgn, CreateWindowExW, DeleteObject, DestroyWindow,
+        GetWindowRgn, ScreenRect, SetWindowRgn,
+    };
+
+    #[test]
+    fn folder_window_count_saturates_cleanly() {
+        assert_eq!(TaskbarBackdrop::count_folder_windows(0, 1), 1);
+        assert_eq!(TaskbarBackdrop::count_folder_windows(2, 3), 5);
+        assert_eq!(TaskbarBackdrop::count_folder_windows(32, 32), 61);
+        assert_eq!(TaskbarBackdrop::count_folder_windows(-1, 4), 4);
+    }
+
+    #[test]
+    fn swatch_palette_lru_and_protection() {
+        let mut p = SwatchPalette::new();
+        assert_eq!(p.count(), 6);
+        assert_eq!(p.get(0), 0xDF2B68);
+        assert_eq!(p.get(1), 0x8D6BE6);
+
+        // Slot 0 protected -> slot 1 replaced
+        assert!(p.remember(0x112233, &[0xDF2B68]));
+        assert_eq!(p.get(0), 0xDF2B68);
+        assert_eq!(p.get(1), 0x112233);
+
+        // Using slot 2 promotes it to MRU so slot 3 becomes next LRU eviction
+        assert!(p.remember(0xB3154D, &[0xDF2B68]));
+        assert!(p.remember(0x445566, &[0xDF2B68]));
+        assert_eq!(p.get(2), 0xB3154D);
+        assert_eq!(p.get(3), 0x445566);
+
+        // All 6 in use -> never evict
+        let all = *p.colors();
+        assert!(!p.remember(0x778899, &all));
+        assert_eq!(*p.colors(), all);
+
+        let saved = p.serialize();
+        let mut loaded = SwatchPalette::new();
+        loaded.load(&saved);
+        assert_eq!(*loaded.colors(), *p.colors());
+        loaded.load("corrupt");
+        assert_eq!(loaded.get(0), 0xDF2B68);
+    }
+
+    #[test]
+    fn tray_menu_compact_black_layout_and_hit_test() {
+        let items = build_tray_menu_items(false, true, true, true);
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].text, "Auto-hide taskbar");
+        assert!(!items[0].checked);
+        assert_eq!(items[1].text, "Extend under taskbar");
+        assert!(items[1].checked);
+        assert!(items[2].is_separator);
+        assert_eq!(items[3].text, "Exit");
+
+        let layout = tray_menu::measure_for_test(&items, 144);
+        assert!(layout.width >= 250 && layout.height > 0);
+        for (i, it) in items.iter().enumerate() {
+            let mid_y = layout.item_tops[i] + layout.item_heights[i] / 2;
+            let expected = if it.is_separator { -1 } else { i as i32 };
+            assert_eq!(layout.hit_test(layout.width / 2, mid_y, &items), expected);
+        }
+        assert_eq!(layout.hit_test(-1, 10, &items), -1);
+        assert_eq!(layout.hit_test(layout.width, 10, &items), -1);
+
+        let (x, y) = TrayMenuLayout::anchor_rect(1910, 1060, layout.width, layout.height, 0, 0, 1920, 1080, 6);
+        assert!(x >= 6 && x + layout.width <= 1914 && y >= 6 && y + layout.height <= 1054);
+
+        let (pixels, w, h) = tray_menu::render_preview_bgra(&items, 144, 1);
+        let sample = ((2 * w + 2) * 4) as usize;
+        assert_eq!((pixels[sample], pixels[sample + 1], pixels[sample + 2]), (0x0D, 0x0A, 0x0B));
+
+        if let Ok(dir) = std::env::var("TASKBAR_STUDIO_PREVIEW_DIR") {
+            let _ = write_bgra_png(&PathBuf::from(dir).join("rust-tray-menu.png"), &pixels, w as u32, h as u32);
+        }
+    }
+
+    // Regression for reported bug (2026-12-13): compact taskbar must re-apply after Explorer resets HRGN!
+    #[test]
+    fn compact_taskbar_reapplies_after_external_hrgn_reset() {
+        let cls = utf16("STATIC");
+        let empty = utf16("");
+        let dummy = unsafe {
+            CreateWindowExW(0x0000_0080, cls.as_ptr(), empty.as_ptr(), 0, 0, 0, 3440, 48, null_mut(), null_mut(), null_mut(), null_mut())
+        };
+        assert!(!dummy.is_null());
+        let mut shape = CompactTaskbar::new();
+        let pid = get_window_pid(dummy);
+        let bar = ScreenRect::new(0.0, 1392.0, 3440.0, 48.0);
+        let layout = TaskbarLayout {
+            window: dummy,
+            process_id: pid,
+            bounds: bar,
+            scale: 1.0,
+            sections: Some(vec![
+                ScreenRect::new(1200.0, 0.0, 900.0, 48.0),
+                ScreenRect::new(3100.0, 0.0, 340.0, 48.0),
+            ]),
+            unavailable_reason: None,
+        };
+        let pos = TaskbarPosition {
+            window: dummy,
+            bar,
+            screen: ScreenRect::new(0.0, 0.0, 3440.0, 1440.0),
+            scale: 1.0,
+        };
+
+        assert!(shape.apply(&layout, &pos, 22));
+        // Simulate Explorer full-bar SIMPLEREGION reset (Auto-hide / Extend under taskbar)
+        let full = unsafe { CreateRectRgn(0, 0, 3440, 48) };
+        assert_ne!(unsafe { SetWindowRgn(dummy, full, 0) }, 0);
+        assert!(shape.apply(&layout, &pos, 22), "Must detect full-bar HRGN reset and re-apply compact.");
+
+        let probe = unsafe { CreateRectRgn(0, 0, 0, 0) };
+        let rtype = unsafe { GetWindowRgn(dummy, probe) };
+        unsafe { DeleteObject(probe); }
+        assert_eq!(rtype, 3, "Must restore COMPLEXREGION (3).");
+
+        // Simulate Explorer NULL HRGN clear
+        assert_ne!(unsafe { SetWindowRgn(dummy, null_mut(), 0) }, 0);
+        assert!(shape.apply(&layout, &pos, 22), "Must detect NULL HRGN reset and re-apply compact.");
+
+        // Steady tick with intact compact region stays a zero-repaint no-op
+        assert!(!shape.apply(&layout, &pos, 22));
+
+        shape.restore();
+        unsafe { DestroyWindow(dummy); }
+    }
+
+    #[test]
+    fn settings_migration_and_roundtrip() {
+        let path = std::env::temp_dir().join(format!("TaskbarStudio.RustTest.{}.xml", unsafe { crate::win32::GetCurrentProcessId() }));
+        std::fs::write(&path, "<StudioSettings shellTransparency=\"37\" />").unwrap();
+        {
+            let mut c = TaskbarController::new(path.clone());
+            assert_eq!(c.start_transparency(), 37);
+            assert_eq!(c.explorer_transparency(), 37);
+            assert_eq!(c.settings_transparency(), 37);
+            assert_eq!(c.general_transparency(), 37);
+            assert_eq!(c.transparency(), 0);
+            assert_eq!(c.linked_transparency(), SURFACE_EXPLORER | SURFACE_START | SURFACE_SETTINGS);
+
+            let mut lv = GlassLevels::default();
+            lv.load("<StudioSettings transparency=\"50\" explorerTransparency=\"53\" startTransparency=\"53\" />");
+            assert_eq!(lv.linked, SURFACE_EXPLORER | SURFACE_START | SURFACE_SETTINGS);
+            assert_eq!(lv.general, 53);
+            assert_eq!(lv.settings, 53);
+
+            let mut upg = GlassLevels::default();
+            upg.load("<StudioSettings transparency=\"50\" startTransparency=\"53\" explorerTransparency=\"65\" generalTransparency=\"53\" linkedTransparency=\"4\" />");
+            assert_eq!(upg.linked, SURFACE_START | SURFACE_SETTINGS);
+
+            for mask in 0..=63 {
+                let mut s = GlassLevels::default();
+                s.linked = mask;
+                s.set(StudioCommand::SetGeneralTransparency, 70);
+                s.set(StudioCommand::SetTransparency, 12);
+                s.set(StudioCommand::SetStartTransparency, 31);
+                s.set(StudioCommand::SetExplorerTransparency, 80);
+                s.set(StudioCommand::SetSettingsTransparency, 42);
+                s.set(StudioCommand::SetStartPinnedTransparency, 25);
+                s.set(StudioCommand::SetStartFoldersTransparency, 15);
+                let exp_start = if (mask & 4) != 0 { 70 } else { 31 };
+                assert_eq!(s.taskbar, if (mask & 1) != 0 { 70 } else { 12 });
+                assert_eq!(s.explorer, if (mask & 2) != 0 { 70 } else { 80 });
+                assert_eq!(s.start, exp_start);
+                assert_eq!(s.settings, if (mask & 32) != 0 { 70 } else { 42 });
+                assert_eq!(s.start_pinned, if (mask & 8) != 0 { exp_start } else { 25 });
+                assert_eq!(s.start_folders, if (mask & 16) != 0 { exp_start } else { 15 });
+                s.set(StudioCommand::SetTransparencyLink, 256 | SURFACE_SETTINGS);
+                assert_eq!(s.settings, 70);
+                s.set(StudioCommand::SetTransparencyLink, SURFACE_SETTINGS);
+                s.set(StudioCommand::SetGeneralTransparency, 19);
+                assert_eq!(s.settings, 70);
+            }
+
+            c.set_shell_transparency(StudioCommand::SetGeneralTransparency, 62);
+            c.set_shell_transparency(StudioCommand::SetTransparencyLink, SURFACE_START);
+            c.set_shell_transparency(StudioCommand::SetStartTransparency, -1);
+            c.set_shell_transparency(StudioCommand::SetTransparencyLink, SURFACE_EXPLORER);
+            c.set_shell_transparency(StudioCommand::SetExplorerTransparency, 101);
+            c.set_shell_transparency(StudioCommand::SetTransparencyLink, SURFACE_SETTINGS);
+            c.set_shell_transparency(StudioCommand::SetSettingsTransparency, 48);
+            c.set_shell_transparency(StudioCommand::SetStartPinnedTransparency, 35);
+            c.set_shell_transparency(StudioCommand::SetStartFoldersTransparency, 20);
+
+            c.set_surface_color(0xDF2B68);
+            c.set_surface_color((2 << 24) | 0x1A9E78);
+            c.set_surface_color((4 << 24) | 0x123456);
+            c.set_surface_color((6 << 24) | 0x0078D4);
+            assert_eq!(c.read_color_slot(0), 0xDF2B68);
+            assert_eq!(c.read_color_slot(2), 0x1A9E78);
+            assert_eq!(c.read_color_slot(4), 0x123456);
+            assert_eq!(c.read_color_slot(6), 0x0078D4);
+            assert_eq!(c.read_color_slot(5), SurfaceColors::default_start_panel_rgb(0xDF2B68));
+            assert_eq!(c.swatches.get(0), 0xDF2B68);
+
+            c.save().unwrap();
+            let saved = TaskbarController::new(path.clone());
+            assert_eq!(saved.start_transparency(), 0);
+            assert_eq!(saved.explorer_transparency(), 100);
+            assert_eq!(saved.settings_transparency(), 48);
+            assert_eq!(saved.start_pinned_transparency(), 35);
+            assert_eq!(saved.start_folders_transparency(), 20);
+            assert_eq!(saved.linked_transparency(), 0);
+            assert_eq!(saved.general_transparency(), 62);
+            assert_eq!(saved.read_color_slot(2), 0x1A9E78);
+            assert_eq!(saved.read_color_slot(4), 0x123456);
+            assert_eq!(saved.read_color_slot(6), 0x0078D4);
+            assert_eq!(saved.swatches.get(0), 0xDF2B68);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn shared_memory_publication_offsets_and_counts() {
+        let mut buf = [0u8; 256];
+        let mut host = TaskbarBackdrop::new();
+        let pid = 12345u32;
+        host.attach_test_view(buf.as_mut_ptr(), pid);
+
+        let read_i = |b: &[u8; 256], off: usize| -> i32 {
+            i32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+        };
+        let write_i = |b: &mut [u8; 256], off: usize, v: i32| {
+            b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+
+        let mut shell = ShellThemeConfig {
+            start_menu: true, file_explorer: true, windows_settings: true,
+            start_transparency: 42, explorer_transparency: 56,
+            start_pinned_transparency: 30, start_folders_transparency: 15, settings_transparency: 48,
+            start_custom_color: true, start_color_rgb: 0x6A3191,
+            explorer_custom_color: true, explorer_color_rgb: 0x1F8B4C,
+            start_pinned_custom_color: true, start_pinned_color_rgb: 0x000000,
+            start_folders_custom_color: false, start_folders_color_rgb: 0x223344,
+            settings_custom_color: true, settings_color_rgb: 0x0078D4,
+            explorer_light: false,
+        };
+
+        assert!(host.write_settings(false, BackdropMode::Fade, 0, false, 0x6A3191, shell, false, false));
+        let seq = read_i(&buf, 16);
+        assert!(seq > 0 && read_i(&buf, 124) == 1 && read_i(&buf, 32) == 0);
+        assert_eq!(read_i(&buf, 48), 0xFF6A_3191u32 as i32);
+        assert_eq!(read_i(&buf, 108), 0xFF6A_3191u32 as i32);
+        assert_eq!(read_i(&buf, 204), 0xFF1F_8B4Cu32 as i32);
+        assert_eq!(read_i(&buf, 208), 0xFF00_0000u32 as i32);
+        assert_eq!(read_i(&buf, 212), 0);
+        assert_eq!(read_i(&buf, 216), 31);
+        assert_eq!(read_i(&buf, 220), 16);
+        assert_eq!(read_i(&buf, 224), 0xFF00_78D4u32 as i32);
+        assert_eq!(read_i(&buf, 228), 49);
+        assert_eq!(read_i(&buf, 104), 42);
+        assert_eq!(read_i(&buf, 168), 57);
+
+        for _ in 0..10 {
+            let hb = read_i(&buf, 96);
+            assert!(!host.write_settings(false, BackdropMode::Fade, 0, false, 0x6A3191, shell, false, false));
+            assert_eq!(read_i(&buf, 16), seq);
+            assert_ne!(read_i(&buf, 96), hb);
+        }
+
+        write_i(&mut buf, 12, pid as i32);
+        write_i(&mut buf, 56, 1);
+        write_i(&mut buf, 156, 3);
+        assert_eq!(host.explorer_window_count(), -1);
+        write_i(&mut buf, 20, seq);
+        assert_eq!(host.explorer_window_count(), 3);
+        write_i(&mut buf, 184, (pid + 1) as i32);
+        write_i(&mut buf, 188, 3);
+        write_i(&mut buf, 192, 1);
+        assert_eq!(host.explorer_window_count(), 4);
+        write_i(&mut buf, 188, 0);
+        assert_eq!(host.explorer_window_count(), 3);
+
+        host.set_status(BackdropStatus::Unavailable);
+        write_i(&mut buf, 12, (pid + 1) as i32);
+        assert_eq!(host.explorer_window_count(), -2);
+        host.set_status(BackdropStatus::Inactive);
+
+        shell.explorer_light = true;
+        assert!(host.write_settings(false, BackdropMode::Fade, 0, false, 0x6A3191, shell, false, false));
+        assert_eq!(read_i(&buf, 164), 1);
+
+        write_i(&mut buf, 8, 0);
+        assert!(host.try_take_over_ipc());
+        assert_eq!(read_i(&buf, 20), 0);
+        assert!(host.write_settings(false, BackdropMode::Fade, 0, false, 0x6A3191, shell, true, false));
+        assert_eq!(read_i(&buf, 60), 1);
+        assert_eq!(read_i(&buf, 120), 0);
+        assert_eq!(read_i(&buf, 124), 0);
+        assert_eq!(read_i(&buf, 128), 0);
+
+        host.detach_test_view();
+    }
+
+    #[test]
+    fn direct2d_five_tab_shell_ui_and_popups() {
+        let mut st = StudioState::new(false);
+        st.connected = true;
+        st.taskbar_available = true;
+        st.hex_text = "#B3154D".into();
+        st.surface_colors = [0xB3154D, 0xB3154D, 0x1F8B4C, 0xB3154D, 0x131216, 0xDF2B68, 0x5C3AB8];
+        st.palette_colors = [0xDF2B68, 0x8D6BE6, 0xB3154D, 0x5C3AB8, 0x131216, 0xF7F5F6];
+
+        let custom_shell: i64 = (42i64 << 56) | (50i64 << 48) | ((SURFACE_START as i64) << 40)
+            | (53i64 << 32) | (65i64 << 24) | (3i64 << 16) | (53i64 << 8) | 7i64;
+        let custom_color: i64 = 35i64 | (20i64 << 8) | (((SURFACE_TASKBAR | SURFACE_START) as i64) << 16) | (1i64 << 24);
+        st.apply_taskbar_snapshot(4 | (12 << 8) | (50 << 16), (0xB3154Di64 << 24) | 1);
+        st.apply_split_snapshot(0x300 | 33);
+        st.apply_shell_snapshot(custom_shell, custom_color);
+
+        // Verify all 5 tabs render cleanly with inline 6 swatches always enabled!
+        let preview_dir = std::env::var("TASKBAR_STUDIO_PREVIEW_DIR").ok().map(PathBuf::from);
+        for tab in 0..5 {
+            st.tab = tab;
+            let pixels = render_offscreen_bgra(&mut st, 816, 824).expect("Direct2D software render must succeed");
+            // Verify dark background pixel
+            assert_eq!((pixels[0], pixels[1], pixels[2]), (0x0D, 0x0A, 0x0B));
+            assert!(st.find_hit(HitId::Tab(1)).is_some(), "Taskbar tab must exist.");
+            let expected_slider = match tab {
+                0 => SliderId::GeneralTrans,
+                1 => SliderId::TaskbarTrans,
+                2 => SliderId::ExplorerTrans,
+                3 => SliderId::StartTrans,
+                _ => SliderId::SettingsTrans,
+            };
+            let s_rc = st.find_hit(HitId::Slider(expected_slider)).expect("Tab slider must lay out.");
+            assert!(s_rc.width() >= 150.0);
+            assert_eq!(st.is_hit_enabled(HitId::Slider(expected_slider)), tab != 3);
+
+            // Check 1-click inline 6 swatches on every surface tab (even linked surfaces!)
+            let tab_surfaces: &[i32] = match tab {
+                1 => &[SURFACE_TASKBAR],
+                2 => &[SURFACE_EXPLORER],
+                3 => &[SURFACE_START, SURFACE_START_PINNED, SURFACE_START_FOLDERS],
+                4 => &[SURFACE_SETTINGS],
+                _ => &[],
+            };
+            for &surf in tab_surfaces {
+                for si in 0..6 {
+                    assert!(st.is_hit_enabled(HitId::SurfaceSwatch(surf, si)), "Inline swatch must stay clickable while linked.");
+                }
+                assert!(st.is_hit_enabled(HitId::SurfaceColorPill(surf)));
+            }
+
+            if let Some(ref dir) = preview_dir {
+                let _ = write_bgra_png(&dir.join(format!("rust-ui-tab-{}.png", tab)), &pixels, 816, 824);
+            }
+        }
+
+        // Also verify Taskbar tab with Compact + Extend under taskbar + Corner radius active
+        st.tab = 1;
+        st.compact = true;
+        st.overlay_taskbar = true;
+        st.radius = 22;
+        let compact_pixels = render_offscreen_bgra(&mut st, 816, 824).unwrap();
+        assert!(st.find_hit(HitId::Slider(SliderId::Radius)).is_some(), "Corner radius slider must appear when Compact is checked.");
+        if let Some(ref dir) = preview_dir {
+            let _ = write_bgra_png(&dir.join("rust-ui-tab-1-compact.png"), &compact_pixels, 816, 824);
+        }
+
+        // Verify floating SurfaceColorPopup floats ABOVE trigger pill without overflowing viewport!
+        st.tab = 3;
+        let _ = render_offscreen_bgra(&mut st, 816, 824);
+        let pill = st.find_hit(HitId::SurfaceColorPill(SURFACE_START_FOLDERS)).unwrap();
+        st.surface_hex_text = "#DF2B68".into();
+        st.popup = PopupMode::Surface(SURFACE_START_FOLDERS, pill);
+        let popup_pixels = render_offscreen_bgra(&mut st, 816, 824).unwrap();
+        let pop_box: RectF = st.find_hit(HitId::PopupBox).expect("Floating popup must render");
+        assert!(pop_box.bottom <= pill.top, "Floating popup must open ABOVE the trigger pill.");
+        assert!(pop_box.top >= 16.0 && pop_box.bottom <= 824.0);
+        if let Some(ref dir) = preview_dir {
+            let _ = write_bgra_png(&dir.join("rust-ui-popup.png"), &popup_pixels, 816, 824);
+        }
+
+        // Verify high contrast hides Explorer controls and repairing disables editing
+        st.popup = PopupMode::None;
+        st.tab = 2;
+        st.apply_shell_snapshot(custom_shell | EXPLORER_HIGH_CONTRAST, custom_color);
+        let _ = render_offscreen_bgra(&mut st, 816, 824);
+        assert!(st.find_hit(HitId::Slider(SliderId::ExplorerTrans)).is_none());
+
+        st.apply_shell_snapshot(custom_shell | SHELL_REPAIRING, custom_color);
+        st.tab = 0;
+        let _ = render_offscreen_bgra(&mut st, 816, 824);
+        assert!(!st.is_hit_enabled(HitId::Slider(SliderId::GeneralTrans)));
+
+        let _ = ALL_SURFACES;
+    }
+}

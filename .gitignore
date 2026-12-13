@@ -1,5 +1,7 @@
 # Local backups, personal settings, and build artifacts
 backup-*/
+target/
+Cargo.lock
 *.bak
 *.tmp
 *.log
