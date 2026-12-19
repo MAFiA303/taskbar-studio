@@ -273,9 +273,13 @@ impl BackgroundStudio {
 
     unsafe fn handle_message(&mut self, handle: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LRESULT {
         if self.shell_message != 0 && msg == self.shell_message {
-            // HSHELL_WINDOWCREATED, HSHELL_WINDOWACTIVATED, HSHELL_RUDEAPPACTIVATED
+            // HSHELL_WINDOWCREATED(1), HSHELL_WINDOWDESTROYED(2), HSHELL_WINDOWACTIVATED(4),
+            // HSHELL_REDRAW(6), HSHELL_RUDEAPPACTIVATED(0x8004)
             if matches!(wp, 1 | 4 | 0x8004) {
                 self.controller.on_shell_window_shown(lp as HWND);
+            }
+            if matches!(wp, 1 | 2 | 6) {
+                self.controller.on_shell_taskbar_changed();
             }
             return 0;
         }
@@ -299,6 +303,7 @@ impl BackgroundStudio {
             }
             WM_ASYNC_COMPACT_DONE => { self.controller.on_async_compact_done(); 0 }
             WM_ASYNC_REPAIR_DONE => { self.controller.finish_repair_auto_hide(); 0 }
+            crate::overlay::WM_MOVE_SIZE => { self.controller.on_move_size(lp as HWND, wp != 0); 0 }
             QUIT_MESSAGE => { PostQuitMessage(0); 0 }
             0x001A | 0x007E | 0x0320 => {
                 self.controller.on_theme_changed();

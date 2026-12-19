@@ -3,9 +3,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::mem::{size_of, zeroed};
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,8 +15,8 @@ use crate::theme::local_folder;
 use crate::win32::{
     self, clear_window_gdi_surface, current_exe_path, find_window, find_window_ex, get_prop,
     get_window_class_name, get_window_pid, is_process_alive, query_process_image_path,
-    refresh_window_surface, remove_prop, set_prop, trim_process_memory, try_get_accent_policy,
-    try_set_accent_policy, utf16, AccentPolicy, CloseHandle,
+    refresh_window_surface, remove_prop, set_prop, spawn_background_process, trim_process_memory,
+    try_get_accent_policy, try_set_accent_policy, utf16, AccentPolicy, CloseHandle,
     ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, CreateEventW,
     CreateFileMappingW, CreateRectRgn, CreateToolhelp32Snapshot, DeleteObject, EnumChildWindows,
     GetNamedSecurityInfoW, GetProcAddress, GetWindowRgn, LoadLibraryW, LocalFree, MapViewOfFile,
@@ -54,7 +52,14 @@ const TAP_CLSID: GUID = GUID {
     data3: 0x4D1F,
     data4: [0x9E, 0x62, 0x8A, 0x4C, 0x5D, 0x30, 0xF1, 0x27],
 };
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Exponential retry backoff for failed XAML tap attaches so an unavailable host
+/// never triggers a continuous process-spawn / CPU storm.
+pub fn attach_retry_delay_ms(failures: u32, base_ms: u32, max_ms: u32) -> u32 {
+    if failures == 0 { return base_ms.min(max_ms); }
+    let shift = (failures - 1).min(10);
+    base_ms.saturating_mul(1u32 << shift).min(max_ms)
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(i32)]
@@ -113,6 +118,7 @@ struct SecondaryHostState {
     endpoint: AtomicI32,
     in_flight: AtomicI32,
     retry_at_ms: AtomicU32,
+    failures: AtomicU32,
 }
 
 impl SecondaryHostState {
@@ -122,7 +128,13 @@ impl SecondaryHostState {
             endpoint: AtomicI32::new(1),
             in_flight: AtomicI32::new(0),
             retry_at_ms: AtomicU32::new(0),
+            failures: AtomicU32::new(0),
         }
+    }
+
+    fn reset_backoff(&self) {
+        self.failures.store(0, Ordering::SeqCst);
+        self.retry_at_ms.store(0, Ordering::SeqCst);
     }
 }
 
@@ -132,6 +144,7 @@ struct AsyncStatus {
     last_endpoint: AtomicI32,
     attach_completed_ms: AtomicU32,
     next_attach_ms: AtomicU32,
+    primary_failures: AtomicU32,
     status: AtomicI32,
     tracked_fills: AtomicI32,
     start_host: SecondaryHostState,
@@ -226,6 +239,8 @@ pub struct TaskbarBackdrop {
     settings_restore_pending: bool,
     pub native_taskbar_effects_active: bool,
     windows_explorer_path: String,
+    steady_tick: u32,
+    non_settings_appframe_pids: Vec<u32>,
 }
 
 impl TaskbarBackdrop {
@@ -238,6 +253,7 @@ impl TaskbarBackdrop {
                 last_endpoint: AtomicI32::new(1),
                 attach_completed_ms: AtomicU32::new(0),
                 next_attach_ms: AtomicU32::new(0),
+                primary_failures: AtomicU32::new(0),
                 status: AtomicI32::new(BackdropStatus::Inactive as i32),
                 tracked_fills: AtomicI32::new(0),
                 start_host: SecondaryHostState::new(132),
@@ -265,6 +281,8 @@ impl TaskbarBackdrop {
             settings_restore_pending: true,
             native_taskbar_effects_active: false,
             windows_explorer_path: format!(r"{}\explorer.exe", win_dir),
+            steady_tick: 0,
+            non_settings_appframe_pids: Vec::with_capacity(8),
         }
     }
 
@@ -333,6 +351,7 @@ impl TaskbarBackdrop {
             self.current_explorer_pid = explorer_pid;
             self.shared.last_endpoint.store(1, Ordering::SeqCst);
             self.shared.next_attach_ms.store(0, Ordering::SeqCst);
+            self.shared.primary_failures.store(0, Ordering::SeqCst);
             self.shared.attach_completed_ms.store(0, Ordering::SeqCst);
             self.probed_alternate_endpoints = false;
             if explorer_pid != 0 && self.owns_shared_ipc() && self.shared.read_int(12) != explorer_pid as i32 {
@@ -340,6 +359,14 @@ impl TaskbarBackdrop {
                     self.shared.write_int(off, 0);
                 }
             }
+        }
+        if force_refresh {
+            self.shared.primary_failures.store(0, Ordering::SeqCst);
+            self.shared.next_attach_ms.store(0, Ordering::SeqCst);
+            self.shared.start_host.reset_backoff();
+            self.shared.settings_host.reset_backoff();
+            self.shared.folder_host.reset_backoff();
+            self.non_settings_appframe_pids.clear();
         }
 
         let view_is_null = self.shared.handles.lock().unwrap().view.is_null();
@@ -369,11 +396,14 @@ impl TaskbarBackdrop {
             self.shared.signal_all();
         }
 
+        self.steady_tick = self.steady_tick.wrapping_add(1);
         let now = self.shared.elapsed_ms();
         let taskbar_ready = self.taskbar_tap_is_ready(explorer_pid);
         if enabled && transparency > 0 && taskbar_ready && self.recovery.is_ready() {
             self.taskbar_restore_pending = true;
-            self.native_taskbar_effects_active = self.apply_native_taskbar(force_refresh);
+            if force_refresh || !self.native_taskbar_effects_active || (self.steady_tick % 3) == 0 {
+                self.native_taskbar_effects_active = self.apply_native_taskbar(force_refresh);
+            }
         } else {
             self.restore_native_taskbar();
         }
@@ -451,7 +481,12 @@ impl TaskbarBackdrop {
     pub fn on_taskbar_created(&mut self) {
         self.restore_native_taskbar();
         self.shared.next_attach_ms.store(0, Ordering::SeqCst);
+        self.shared.primary_failures.store(0, Ordering::SeqCst);
         self.shared.attach_completed_ms.store(0, Ordering::SeqCst);
+        self.shared.start_host.reset_backoff();
+        self.shared.settings_host.reset_backoff();
+        self.shared.folder_host.reset_backoff();
+        self.non_settings_appframe_pids.clear();
         self.probed_alternate_endpoints = false;
         self.shared.last_endpoint.store(1, Ordering::SeqCst);
     }
@@ -506,21 +541,37 @@ impl TaskbarBackdrop {
 
     pub fn on_shell_window_shown(&mut self, hwnd: HWND) {
         if hwnd.is_null() || self.current_explorer_pid == 0 { return; }
-        let mut class = [0u16; 32];
+        let mut class = [0u16; 48];
         let len = get_window_class_name(hwnd, &mut class);
-        if !class[..len].iter().copied().eq("CabinetWClass".encode_utf16()) { return; }
-        if !self.owns_shared_ipc() || self.shared.read_int(124) == 0 { return; }
+        if len == 0 { return; }
+        if !self.owns_shared_ipc() { return; }
 
-        // Only wake the folder's worker. A shell notification isn't a settings
-        // change and must not trigger a taskbar, Start, or Settings repaint.
-        let pid = get_window_pid(hwnd);
-        if pid == self.current_explorer_pid {
-            self.shared.signal_event_handle(0);
-        } else if pid != 0 {
-            if pid == self.shared.read_int(184) as u32 {
-                self.shared.signal_event_handle(3);
-            } else {
-                self.refresh_folder_host(self.current_explorer_pid, self.shared.elapsed_ms());
+        if class[..len].iter().copied().eq("CabinetWClass".encode_utf16()) {
+            if self.shared.read_int(124) == 0 { return; }
+            // Only wake the folder's worker. A shell notification isn't a settings
+            // change and must not trigger a taskbar, Start, or Settings repaint.
+            let pid = get_window_pid(hwnd);
+            if pid == self.current_explorer_pid {
+                self.shared.signal_event_handle(0);
+            } else if pid != 0 {
+                if pid == self.shared.read_int(184) as u32 {
+                    self.shared.signal_event_handle(3);
+                } else {
+                    self.shared.folder_host.reset_backoff();
+                    self.refresh_folder_host(self.current_explorer_pid, self.shared.elapsed_ms());
+                }
+            }
+            return;
+        }
+        // Reset backoff immediately when a new Settings or Start window appears.
+        if class[..len].iter().copied().eq("ApplicationFrameWindow".encode_utf16()) {
+            if self.shared.read_int(128) != 0 {
+                self.shared.settings_host.reset_backoff();
+                self.non_settings_appframe_pids.clear();
+            }
+        } else if class[..len].iter().copied().eq("Windows.UI.Core.CoreWindow".encode_utf16()) {
+            if self.shared.read_int(120) != 0 {
+                self.shared.start_host.reset_backoff();
             }
         }
     }
@@ -586,23 +637,36 @@ impl TaskbarBackdrop {
                 _ => &shared.folder_host,
             };
             let _reset = DeferFlag(&host.in_flight);
-            host.retry_at_ms.store(shared.elapsed_ms().wrapping_add(2500), Ordering::SeqCst);
             let target_pid = if explicit_pid != 0 {
                 explicit_pid
             } else {
-                find_process_pid_by_exe_name("StartMenuExperienceHost.exe")
+                find_start_menu_pid()
             };
-            if target_pid == 0 || shared.disposed.load(Ordering::SeqCst) { return; }
-            let Some(dll_path) = shared.ensure_tap_dll_extracted() else { return; };
+            if target_pid == 0 || shared.disposed.load(Ordering::SeqCst) {
+                let fails = host.failures.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                let delay = attach_retry_delay_ms(fails, 4000, 60_000);
+                host.retry_at_ms.store(shared.elapsed_ms().wrapping_add(delay), Ordering::SeqCst);
+                return;
+            }
+            let Some(dll_path) = shared.ensure_tap_dll_extracted() else {
+                let fails = host.failures.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                let delay = attach_retry_delay_ms(fails, 3000, 60_000);
+                host.retry_at_ms.store(shared.elapsed_ms().wrapping_add(delay), Ordering::SeqCst);
+                return;
+            };
             if shared.disposed.load(Ordering::SeqCst) { return; }
             let start_ep = host.endpoint.load(Ordering::SeqCst).max(1);
-            let (hr, ep) = run_out_of_process_attach(&shared, target_pid, &dll_path, start_ep, 0);
+            let deep_scan = host.failures.load(Ordering::SeqCst) == 0 || start_ep > 256;
+            let (hr, ep) = run_out_of_process_attach(&shared, target_pid, &dll_path, start_ep, 0, deep_scan);
             if hr >= 0 && ep > 0 {
                 host.endpoint.store(ep, Ordering::SeqCst);
+                host.failures.store(0, Ordering::SeqCst);
                 host.retry_at_ms.store(shared.elapsed_ms().wrapping_add(2000), Ordering::SeqCst);
                 shared.signal_event_handle(host_kind);
             } else {
-                let delay = if host_kind == 1 { 3000 } else { 2000 };
+                let fails = host.failures.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                let base = if host_kind == 1 { 3000 } else { 2500 };
+                let delay = attach_retry_delay_ms(fails, base, 60_000);
                 host.retry_at_ms.store(shared.elapsed_ms().wrapping_add(delay), Ordering::SeqCst);
             }
         });
@@ -617,13 +681,16 @@ impl TaskbarBackdrop {
         thread::spawn(move || {
             let _reset = DeferFlag(&shared.attach_in_flight);
             let Some(dll_path) = shared.ensure_tap_dll_extracted() else {
+                let fails = shared.primary_failures.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                let delay = attach_retry_delay_ms(fails, 3000, 60_000);
                 shared.status.store(BackdropStatus::Unavailable as i32, Ordering::SeqCst);
-                shared.next_attach_ms.store(shared.elapsed_ms().wrapping_add(3000), Ordering::SeqCst);
+                shared.next_attach_ms.store(shared.elapsed_ms().wrapping_add(delay), Ordering::SeqCst);
                 return;
             };
             let last_ep = shared.last_endpoint.load(Ordering::SeqCst).max(1);
             let skip_idx = if skip_current_endpoint { last_ep } else { 0 };
-            let (hr, attached_ep) = run_out_of_process_attach(&shared, explorer_pid, &dll_path, last_ep, skip_idx);
+            let deep_scan = shared.primary_failures.load(Ordering::SeqCst) == 0 || last_ep > 256;
+            let (hr, attached_ep) = run_out_of_process_attach(&shared, explorer_pid, &dll_path, last_ep, skip_idx, deep_scan);
             if attached_ep > 0 {
                 shared.last_endpoint.store(attached_ep, Ordering::SeqCst);
             }
@@ -631,6 +698,7 @@ impl TaskbarBackdrop {
                 return;
             }
             if hr >= 0 {
+                shared.primary_failures.store(0, Ordering::SeqCst);
                 shared.attach_completed_ms.store(shared.elapsed_ms().max(1), Ordering::SeqCst);
                 for _ in 0..20 {
                     if shared.disposed.load(Ordering::SeqCst) { break; }
@@ -659,10 +727,14 @@ impl TaskbarBackdrop {
                     BackdropStatus::Connecting
                 };
                 shared.status.store(st as i32, Ordering::SeqCst);
-                shared.next_attach_ms.store(shared.elapsed_ms().wrapping_add(1500), Ordering::SeqCst);
+                let fails = shared.primary_failures.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                let delay = attach_retry_delay_ms(fails, 2500, 60_000);
+                shared.next_attach_ms.store(shared.elapsed_ms().wrapping_add(delay), Ordering::SeqCst);
             } else {
+                let fails = shared.primary_failures.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                let delay = attach_retry_delay_ms(fails, 3000, 60_000);
                 shared.status.store(BackdropStatus::Unavailable as i32, Ordering::SeqCst);
-                shared.next_attach_ms.store(shared.elapsed_ms().wrapping_add(3000), Ordering::SeqCst);
+                shared.next_attach_ms.store(shared.elapsed_ms().wrapping_add(delay), Ordering::SeqCst);
             }
             trim_process_memory();
         });
@@ -679,8 +751,19 @@ impl TaskbarBackdrop {
             if core_win.is_null() { continue; }
             let core_pid = get_window_pid(core_win);
             if core_pid == 0 { continue; }
+            if !force_surface_clear && self.non_settings_appframe_pids.contains(&core_pid) {
+                continue;
+            }
             let Some(img) = query_process_image_path(core_pid) else { continue; };
-            if !img.to_ascii_lowercase().ends_with(r"\systemsettings.exe") { continue; }
+            if !img.to_ascii_lowercase().ends_with(r"\systemsettings.exe") {
+                if self.non_settings_appframe_pids.len() >= 16 {
+                    self.non_settings_appframe_pids.clear();
+                }
+                if !self.non_settings_appframe_pids.contains(&core_pid) {
+                    self.non_settings_appframe_pids.push(core_pid);
+                }
+                continue;
+            }
             found = core_pid;
             if self.shared.read_int(144) == core_pid as i32
                 && self.shared.read_int(148) == 3
@@ -979,44 +1062,39 @@ pub fn run_attach_cli(args: &[String]) -> i32 {
     if dll_path.is_empty() || !Path::new(dll_path).exists() { return 0x8007_0002u32 as i32; }
     let start_idx = args[3].parse::<i32>().unwrap_or(1);
     let skip_idx = args[4].parse::<i32>().unwrap_or(0);
+    let deep_scan = args.get(5).map_or(true, |v| v != "0");
 
-    let (hr, endpoint) = attach_verified_tap(target_pid, dll_path, start_idx, skip_idx);
+    let (hr, endpoint) = attach_verified_tap(target_pid, dll_path, start_idx, skip_idx, deep_scan);
     if hr >= 0 && endpoint > 0 { return endpoint; }
     if hr == ERROR_NOT_FOUND_HR { 0 } else { hr }
 }
 
-fn run_out_of_process_attach(shared: &AsyncStatus, target_pid: u32, dll_path: &str, start_idx: i32, skip_idx: i32) -> (i32, i32) {
+fn run_out_of_process_attach(
+    shared: &AsyncStatus,
+    target_pid: u32,
+    dll_path: &str,
+    start_idx: i32,
+    skip_idx: i32,
+    deep_scan: bool,
+) -> (i32, i32) {
     if shared.disposed.load(Ordering::SeqCst) { return (ERROR_NOT_FOUND_HR, 0); }
     let exe = current_exe_path();
-    if let Ok(mut child) = Command::new(exe)
-        .args(["--attach-tap", &target_pid.to_string(), dll_path, &start_idx.to_string(), &skip_idx.to_string()])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-    {
-        let start = Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    let code = status.code().unwrap_or(0);
-                    if code > 0 { return (0, code); }
-                    return (if code == 0 { ERROR_NOT_FOUND_HR } else { code }, 0);
-                }
-                Ok(None) => {
-                    if start.elapsed() > Duration::from_millis(7000) {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return (0x8007_05B4u32 as i32, 0);
-                    }
-                    thread::sleep(Duration::from_millis(20));
-                }
-                Err(_) => break,
-            }
+    let pid_s = target_pid.to_string();
+    let start_s = start_idx.to_string();
+    let skip_s = skip_idx.to_string();
+    let deep_s = if deep_scan { "1" } else { "0" };
+    if let Some(child) = spawn_background_process(&exe, &["--attach-tap", &pid_s, dll_path, &start_s, &skip_s, deep_s]) {
+        if let Some(code) = child.wait_timeout(7000) {
+            if code > 0 { return (0, code); }
+            return (if code == 0 { ERROR_NOT_FOUND_HR } else { code }, 0);
         }
+        child.kill();
+        return (0x8007_05B4u32 as i32, 0);
     }
     if shared.disposed.load(Ordering::SeqCst) {
         (ERROR_NOT_FOUND_HR, 0)
     } else {
-        attach_verified_tap(target_pid, dll_path, start_idx, skip_idx)
+        attach_verified_tap(target_pid, dll_path, start_idx, skip_idx, deep_scan)
     }
 }
 
@@ -1033,7 +1111,10 @@ fn load_init_xaml_diag() -> Option<InitXamlDiagExFn> {
     }
 }
 
-fn attach_verified_tap(pid: u32, path: &str, start_idx: i32, skip_idx: i32) -> (i32, i32) {
+fn attach_verified_tap(pid: u32, path: &str, start_idx: i32, skip_idx: i32, deep_scan: bool) -> (i32, i32) {
+    if !is_process_alive(pid) {
+        return (ERROR_NOT_FOUND_HR, 0);
+    }
     let Some(_guard_file) = open_verified_tap(Path::new(path), EMBEDDED_TAP_DLL) else {
         return (0x8007_000Du32 as i32, 0);
     };
@@ -1065,7 +1146,8 @@ fn attach_verified_tap(pid: u32, path: &str, start_idx: i32, skip_idx: i32) -> (
     }
     if last_err != ERROR_NOT_FOUND_HR { return (last_err, 0); }
 
-    for i in 1..=4000 {
+    let max_scan = if deep_scan { 4000 } else { 256 };
+    for i in 1..=max_scan {
         if i >= start && i <= start + 24 { continue; }
         let ep = utf16(&format!("VisualDiagConnection{}", i));
         let hr = unsafe { init_fn(ep.as_ptr(), pid, empty_w.as_ptr(), dll_w.as_ptr(), TAP_CLSID, empty_w.as_ptr()) };
@@ -1201,6 +1283,16 @@ fn cleanup_old_tap_dlls(dir: &Path, current: &Path) {
             }
         }
     }
+}
+
+fn find_start_menu_pid() -> u32 {
+    // O(1) Win32 window check first — avoids enumerating all system processes on every probe.
+    let wnd = find_window(Some("Windows.UI.Core.CoreWindow"), Some("Start"));
+    if !wnd.is_null() {
+        let pid = get_window_pid(wnd);
+        if pid != 0 { return pid; }
+    }
+    find_process_pid_by_exe_name("StartMenuExperienceHost.exe")
 }
 
 fn find_process_pid_by_exe_name(exe_name: &str) -> u32 {

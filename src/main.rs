@@ -441,4 +441,38 @@ mod tests {
 
         let _ = ALL_SURFACES;
     }
+
+    #[test]
+    fn background_spawn_flags_suppress_cursor_feedback_and_quote_args() {
+        use crate::win32::{
+            build_background_startup_info, quote_windows_arg, spawn_background_process,
+            STARTF_FORCEOFFFEEDBACK, STARTF_USESHOWWINDOW,
+        };
+        let si = build_background_startup_info();
+        assert_ne!(si.dwFlags & STARTF_FORCEOFFFEEDBACK, 0, "Must suppress IDC_APPSTARTING busy cursor.");
+        assert_ne!(si.dwFlags & STARTF_USESHOWWINDOW, 0);
+        assert_eq!(si.wShowWindow, 0);
+
+        assert_eq!(quote_windows_arg("--attach-tap"), "--attach-tap");
+        assert_eq!(quote_windows_arg(r"C:\Program Files\Taskbar Studio.exe"), r#""C:\Program Files\Taskbar Studio.exe""#);
+        assert_eq!(quote_windows_arg(r#"a"b\"#), r#""a\"b\\""#);
+
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let cmd_exe = format!(r"{}\System32\cmd.exe", sys_root);
+        let child = spawn_background_process(&cmd_exe, &["/C", "exit", "42"])
+            .expect("spawn_background_process must launch a hidden background helper");
+        assert_eq!(child.wait_timeout(5000), Some(42));
+    }
+
+    #[test]
+    fn attach_retry_backoff_grows_exponentially_and_caps() {
+        use crate::backdrop::attach_retry_delay_ms;
+        assert_eq!(attach_retry_delay_ms(1, 3000, 60_000), 3000);
+        assert_eq!(attach_retry_delay_ms(2, 3000, 60_000), 6000);
+        assert_eq!(attach_retry_delay_ms(3, 3000, 60_000), 12_000);
+        assert_eq!(attach_retry_delay_ms(4, 3000, 60_000), 24_000);
+        assert_eq!(attach_retry_delay_ms(5, 3000, 60_000), 48_000);
+        assert_eq!(attach_retry_delay_ms(6, 3000, 60_000), 60_000);
+        assert_eq!(attach_retry_delay_ms(50, 3000, 60_000), 60_000);
+    }
 }

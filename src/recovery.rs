@@ -1,24 +1,21 @@
-use std::os::windows::process::CommandExt;
-use std::process::{Child, Command};
 use std::ptr::{null, null_mut};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::backdrop;
 use crate::win32::{
-    current_exe_path, query_process_image_path, trim_process_memory, utf16, CloseHandle,
-    CreateEventW, GetCurrentProcessId, OpenEventW, OpenProcess, SetEvent, WaitForSingleObject,
-    HANDLE,
+    current_exe_path, query_process_image_path, spawn_background_process, trim_process_memory,
+    utf16, CloseHandle, CreateEventW, GetCurrentProcessId, OpenEventW, OpenProcess, SetEvent,
+    SpawnedProcess, WaitForSingleObject, HANDLE,
 };
 
 pub const ARGUMENT: &str = "--restore-backdrop";
 const READY_PREFIX: &str = r"Local\TaskbarStudio.BackdropRecovery.";
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub struct BackdropRecovery {
     pub owner_id: i32,
     ready: HANDLE,
-    watcher: Option<Child>,
+    watcher: Option<SpawnedProcess>,
     token_counter: u64,
 }
 
@@ -33,8 +30,8 @@ impl BackdropRecovery {
     }
 
     pub fn is_ready(&mut self) -> bool {
-        if let Some(ref mut child) = self.watcher {
-            if matches!(child.try_wait(), Ok(None)) {
+        if let Some(ref child) = self.watcher {
+            if child.is_running() {
                 return !self.ready.is_null() && unsafe { WaitForSingleObject(self.ready, 0) } == 0;
             }
         }
@@ -48,18 +45,12 @@ impl BackdropRecovery {
             return false;
         }
         let exe = current_exe_path();
-        match Command::new(exe)
-            .args([ARGUMENT, &self.owner_id.to_string(), &token])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-        {
-            Ok(child) => {
-                self.ready = ev;
-                self.watcher = Some(child);
-            }
-            Err(_) => {
-                unsafe { CloseHandle(ev); }
-            }
+        let owner_str = self.owner_id.to_string();
+        if let Some(child) = spawn_background_process(&exe, &[ARGUMENT, &owner_str, &token]) {
+            self.ready = ev;
+            self.watcher = Some(child);
+        } else {
+            unsafe { CloseHandle(ev); }
         }
         false
     }

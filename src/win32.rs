@@ -189,6 +189,40 @@ pub struct SECURITY_ATTRIBUTES {
 }
 
 #[repr(C)]
+pub struct STARTUPINFOW {
+    pub cb: DWORD,
+    pub lpReserved: *mut u16,
+    pub lpDesktop: *mut u16,
+    pub lpTitle: *mut u16,
+    pub dwX: DWORD,
+    pub dwY: DWORD,
+    pub dwXSize: DWORD,
+    pub dwYSize: DWORD,
+    pub dwXCountChars: DWORD,
+    pub dwYCountChars: DWORD,
+    pub dwFillAttribute: DWORD,
+    pub dwFlags: DWORD,
+    pub wShowWindow: WORD,
+    pub cbReserved2: WORD,
+    pub lpReserved2: *mut u8,
+    pub hStdInput: HANDLE,
+    pub hStdOutput: HANDLE,
+    pub hStdError: HANDLE,
+}
+
+#[repr(C)]
+pub struct PROCESS_INFORMATION {
+    pub hProcess: HANDLE,
+    pub hThread: HANDLE,
+    pub dwProcessId: DWORD,
+    pub dwThreadId: DWORD,
+}
+
+pub const STARTF_USESHOWWINDOW: DWORD = 0x0000_0001;
+pub const STARTF_FORCEOFFFEEDBACK: DWORD = 0x0000_0080;
+pub const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
+
+#[repr(C)]
 pub struct PROCESSENTRY32W {
     pub dwSize: DWORD,
     pub cntUsage: DWORD,
@@ -332,6 +366,11 @@ extern "system" {
     pub fn Process32FirstW(snap: HANDLE, entry: *mut PROCESSENTRY32W) -> BOOL;
     pub fn Process32NextW(snap: HANDLE, entry: *mut PROCESSENTRY32W) -> BOOL;
     pub fn CreateFileW(name: *const u16, access: DWORD, share: DWORD, sa: *const SECURITY_ATTRIBUTES, disp: DWORD, flags: DWORD, tmpl: HANDLE) -> HANDLE;
+    pub fn CreateProcessW(
+        app: *const u16, cmd: *mut u16, proc_sa: *const SECURITY_ATTRIBUTES,
+        thread_sa: *const SECURITY_ATTRIBUTES, inherit: BOOL, flags: DWORD,
+        env: *mut c_void, dir: *const u16, si: *const STARTUPINFOW, pi: *mut PROCESS_INFORMATION,
+    ) -> BOOL;
 }
 
 #[link(name = "psapi")]
@@ -862,6 +901,118 @@ pub fn is_process_alive(pid: u32) -> bool {
     let alive = unsafe { GetExitCodeProcess(proc, &mut code) != 0 && code == 259 };
     unsafe { CloseHandle(proc); }
     alive
+}
+
+pub fn build_background_startup_info() -> STARTUPINFOW {
+    let mut si: STARTUPINFOW = unsafe { zeroed() };
+    si.cb = size_of::<STARTUPINFOW>() as DWORD;
+    // STARTF_FORCEOFFFEEDBACK stops Windows from flashing the spinning busy cursor
+    // (IDC_APPSTARTING) whenever we spawn a hidden GUI-subsystem helper process.
+    si.dwFlags = STARTF_FORCEOFFFEEDBACK | STARTF_USESHOWWINDOW;
+    si.wShowWindow = 0; // SW_HIDE
+    si
+}
+
+pub fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'"')) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) { out.push('\\'); }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes { out.push('\\'); }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) { out.push('\\'); }
+    out.push('"');
+    out
+}
+
+pub struct SpawnedProcess {
+    handle: HANDLE,
+}
+unsafe impl Send for SpawnedProcess {}
+
+impl SpawnedProcess {
+    pub fn is_running(&self) -> bool {
+        if self.handle.is_null() { return false; }
+        let mut code: DWORD = 0;
+        unsafe { GetExitCodeProcess(self.handle, &mut code) != 0 && code == 259 }
+    }
+
+    pub fn wait_timeout(&self, timeout_ms: DWORD) -> Option<i32> {
+        if self.handle.is_null() { return None; }
+        let w = unsafe { WaitForSingleObject(self.handle, timeout_ms) };
+        if w != 0 { return None; }
+        let mut code: DWORD = 0;
+        if unsafe { GetExitCodeProcess(self.handle, &mut code) } != 0 {
+            Some(code as i32)
+        } else {
+            Some(0)
+        }
+    }
+
+    pub fn kill(&self) {
+        if !self.handle.is_null() {
+            unsafe {
+                TerminateProcess(self.handle, 1);
+                WaitForSingleObject(self.handle, 1000);
+            }
+        }
+    }
+}
+
+impl Drop for SpawnedProcess {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { CloseHandle(self.handle); }
+            self.handle = null_mut();
+        }
+    }
+}
+
+pub fn spawn_background_process(exe: &str, args: &[&str]) -> Option<SpawnedProcess> {
+    if exe.is_empty() { return None; }
+    let mut cmd = quote_windows_arg(exe);
+    for a in args {
+        cmd.push(' ');
+        cmd.push_str(&quote_windows_arg(a));
+    }
+    let app_w = utf16(exe);
+    let mut cmd_w = utf16(&cmd);
+    let si = build_background_startup_info();
+    let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
+    let ok = unsafe {
+        CreateProcessW(
+            app_w.as_ptr(),
+            cmd_w.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_NO_WINDOW,
+            null_mut(),
+            null(),
+            &si,
+            &mut pi,
+        )
+    };
+    if ok == 0 || pi.hProcess.is_null() {
+        return None;
+    }
+    if !pi.hThread.is_null() {
+        unsafe { CloseHandle(pi.hThread); }
+    }
+    Some(SpawnedProcess { handle: pi.hProcess })
 }
 
 // Create a crisp HICON directly from embedded ICO bytes at the requested pixel size.

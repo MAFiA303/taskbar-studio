@@ -8,10 +8,13 @@ use crate::win32::{
     find_window, find_window_ex, get_window_class_name, get_window_pid, is_resizable_window,
     is_taskbar_auto_hidden, is_taskbar_menu_open, is_window_arranged, is_window_cloaked,
     monitor_handle_for_window, try_read_extended_style, visible_window_bounds, window_bounds,
-    EnumWindows, GetAsyncKeyState, GetForegroundWindow, GetMonitorInfoW, GetTickCount64, GetWindow,
+    EnumWindows, GetForegroundWindow, GetMonitorInfoW, GetTickCount64, GetWindow,
     IsIconic, IsWindowVisible, IsZoomed, ScreenRect, SetWindowPos, SystemParametersInfoW, BOOL,
     DWORD, HMONITOR, HWND, LPARAM, MONITORINFO, RECT,
 };
+
+mod snap_preview;
+pub use snap_preview::{PREVIEW_TIMER_ID, WM_MOVE_SIZE};
 
 const SPI_SETWORKAREA: u32 = 0x002F;
 const SPIF_SENDCHANGE: u32 = 0x0002;
@@ -37,6 +40,7 @@ struct WorkAreaChange {
 }
 
 pub struct TaskbarOverlay {
+    preview: snap_preview::SidePreview,
     managed_monitors: HashMap<usize, WorkAreaChange>,
     extended_windows: Vec<usize>,
     last_tried_frame: HashMap<usize, RECT>,
@@ -51,6 +55,7 @@ pub struct TaskbarOverlay {
 impl TaskbarOverlay {
     pub fn new() -> Self {
         Self {
+            preview: snap_preview::SidePreview::default(),
             managed_monitors: HashMap::with_capacity(4),
             extended_windows: Vec::with_capacity(16),
             last_tried_frame: HashMap::with_capacity(16),
@@ -67,23 +72,39 @@ impl TaskbarOverlay {
         self.last_auto_hide_check_tick = 0;
     }
 
-    pub fn apply(&mut self, enabled: bool, clear_gdi_when_raised: bool) {
+    pub fn move_size(&mut self, window: HWND, started: bool) {
+        self.preview.move_size(window, started);
+        if started { self.update_preview(); }
+    }
+
+    pub fn update_preview(&mut self) {
+        self.preview.update(&self.managed_monitors);
+    }
+
+    pub fn apply(&mut self, host: HWND, enabled: bool, clear_gdi_when_raised: bool) -> bool {
         if !enabled {
             self.restore();
-            return;
+            return false;
         }
-        let taskbars = fill_taskbars();
-        if taskbars.is_empty() { return; }
+        let (taskbars, tb_count) = fill_taskbars_buf();
+        if tb_count == 0 {
+            self.preview.stop();
+            return false;
+        }
 
         let now = unsafe { GetTickCount64() };
-        if self.last_auto_hide_check_tick == 0 || now.saturating_sub(self.last_auto_hide_check_tick) >= 2000 {
-            let Some(ah) = is_taskbar_auto_hidden() else { return; };
+        if self.last_auto_hide_check_tick == 0 || now.saturating_sub(self.last_auto_hide_check_tick) >= 4000 {
+            let Some(ah) = is_taskbar_auto_hidden() else { return false; };
             self.cached_auto_hide = ah;
             self.last_auto_hide_check_tick = now.max(1);
         }
-        if self.cached_auto_hide { return; }
+        if self.cached_auto_hide {
+            self.preview.stop();
+            return false;
+        }
+        self.preview.listen(host);
 
-        let dragging = (unsafe { GetAsyncKeyState(0x01) } & (0x8000u16 as i16)) != 0;
+        let dragging = snap_preview::primary_button_down();
         let drag_just_ended = self.was_dragging && !dragging;
         self.was_dragging = dragging;
 
@@ -97,9 +118,11 @@ impl TaskbarOverlay {
         let fg_changed = (fg as usize) != self.last_fg_window || fg_rect != self.last_fg_rect;
         self.last_fg_window = fg as usize;
         self.last_fg_rect = fg_rect;
-        let periodic_sweep = self.last_full_sweep_tick == 0 || now.saturating_sub(self.last_full_sweep_tick) >= 1800;
+        // Relax periodic full-desktop EnumWindows sweeps when idle (still fires immediately on fg/work/drag changes).
+        let periodic_sweep = self.last_full_sweep_tick == 0 || now.saturating_sub(self.last_full_sweep_tick) >= 10_000;
+        let mut any_work_changed = false;
 
-        for bar in taskbars {
+        for &bar in &taskbars[..tb_count] {
             let mon = monitor_handle_for_window(bar);
             if mon.is_null() { continue; }
             let mut info = MONITORINFO {
@@ -137,6 +160,7 @@ impl TaskbarOverlay {
                 self.managed_monitors.insert(mon_key, next);
                 change = Some(next);
                 work_changed = true;
+                any_work_changed = true;
             }
 
             if !dragging && (work_changed || drag_just_ended || fg_changed || periodic_sweep) {
@@ -147,9 +171,12 @@ impl TaskbarOverlay {
             }
             ensure_taskbar_above_foreground(bar, mon, fg, clear_gdi_when_raised);
         }
+        dragging || drag_just_ended || fg_changed || any_work_changed
     }
 
     pub fn restore(&mut self) {
+        self.preview.stop();
+        self.was_dragging = false;
         self.last_auto_hide_check_tick = 0;
         self.last_full_sweep_tick = 0;
         self.last_fg_window = 0;
@@ -501,15 +528,17 @@ fn is_shell_flyout_or_menu(fg: HWND, taskbar: HWND) -> bool {
 
 fn ensure_taskbar_above_foreground(taskbar: HWND, mon: HMONITOR, fg: HWND, clear_gdi: bool) {
     if fg.is_null() || fg == taskbar || unsafe { IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 } { return; }
-    if is_taskbar_menu_open(taskbar) || monitor_handle_for_window(fg) != mon { return; }
-    if is_shell_flyout_or_menu(fg, taskbar) { return; }
+    if monitor_handle_for_window(fg) != mon { return; }
 
+    // Fast path: 99%+ of ticks the taskbar is already above fg in z-order.
+    // Checking z-order first avoids GetGUIThreadInfo and class-name String allocations.
     let mut cur = fg;
     for _ in 0..96 {
         cur = unsafe { GetWindow(cur, GW_HWNDPREV) };
         if cur.is_null() { break; }
         if cur == taskbar { return; }
     }
+    if is_taskbar_menu_open(taskbar) || is_shell_flyout_or_menu(fg, taskbar) { return; }
     unsafe {
         SetWindowPos(taskbar, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
     }
@@ -518,15 +547,25 @@ fn ensure_taskbar_above_foreground(taskbar: HWND, mon: HMONITOR, fg: HWND, clear
     }
 }
 
-fn fill_taskbars() -> Vec<HWND> {
-    let mut list = Vec::with_capacity(4);
+fn fill_taskbars_buf() -> ([HWND; 8], usize) {
+    let mut list = [null_mut(); 8];
+    let mut count = 0usize;
     let primary = find_window(Some("Shell_TrayWnd"), None);
-    if !primary.is_null() { list.push(primary); }
+    if !primary.is_null() {
+        list[count] = primary;
+        count += 1;
+    }
     let mut sec = null_mut();
-    loop {
+    while count < list.len() {
         sec = find_window_ex(null_mut(), sec, Some("Shell_SecondaryTrayWnd"), None);
         if sec.is_null() { break; }
-        list.push(sec);
+        list[count] = sec;
+        count += 1;
     }
-    list
+    (list, count)
+}
+
+fn fill_taskbars() -> Vec<HWND> {
+    let (buf, n) = fill_taskbars_buf();
+    buf[..n].to_vec()
 }

@@ -1,13 +1,14 @@
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 
 use crate::autohide::TaskbarPosition;
 use crate::win32::{
     clear_window_gdi_surface, find_window, find_window_ex, get_dpi_for_window, get_window_pid,
     utf16, window_bounds, CoCreateInstance, CoInitializeEx, CombineRgn, CreateRectRgn,
-    CreateRoundRectRgn, DeleteObject, EqualRgn, GetWindowRgn, ScreenRect, SetWindowRgn,
-    SysAllocStringLen, SysFreeString, SysStringLen, GUID, HRESULT, HRGN, HWND,
+    CreateRoundRectRgn, DeleteObject, EqualRgn, GetWindowRgn, PostMessageW, ScreenRect,
+    SetWindowRgn, SysAllocStringLen, SysFreeString, SysStringLen, GUID, HRESULT, HRGN, HWND,
 };
 
 #[derive(Clone, Debug)]
@@ -404,6 +405,10 @@ impl CompactTaskbar {
         self.applied_bar_width = 0.0;
     }
 
+    pub fn is_intact(&mut self, window: HWND) -> bool {
+        !window.is_null() && window == self.styled_window && self.is_applied_region_intact(window)
+    }
+
     fn is_applied_region_intact(&mut self, window: HWND) -> bool {
         if self.applied_region.is_null() { return false; }
         if self.probe_region.is_null() {
@@ -561,4 +566,89 @@ fn union_piece(result: HRGN, piece: HRGN) -> bool {
     let ok = unsafe { CombineRgn(result, result, piece, REGION_UNION) } != REGION_ERROR;
     unsafe { DeleteObject(piece); }
     ok
+}
+
+struct MeasureState {
+    pending_request: Option<(i32, usize, u32)>, // (gen, host_hwnd, done_msg)
+    result: Option<(i32, TaskbarLayout)>,
+    shutdown: bool,
+}
+
+/// Persistent single sleeping worker thread for UI Automation taskbar measurements.
+/// Avoids creating/destroying an OS thread and re-running DLL_THREAD_ATTACH every tick.
+pub struct CompactMeasurer {
+    shared: Arc<(Mutex<MeasureState>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl CompactMeasurer {
+    pub fn new() -> Self {
+        Self {
+            shared: Arc::new((
+                Mutex::new(MeasureState {
+                    pending_request: None,
+                    result: None,
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            )),
+            worker: None,
+        }
+    }
+
+    pub fn request(&mut self, gen: i32, host: HWND, done_msg: u32) {
+        if self.worker.is_none() {
+            let shared = Arc::clone(&self.shared);
+            self.worker = Some(thread::spawn(move || {
+                let (lock, cv) = &*shared;
+                loop {
+                    let req = {
+                        let mut st = lock.lock().unwrap();
+                        while st.pending_request.is_none() && !st.shutdown {
+                            st = cv.wait(st).unwrap();
+                        }
+                        if st.shutdown { break; }
+                        st.pending_request.take()
+                    };
+                    if let Some((req_gen, host_raw, msg)) = req {
+                        let layout = TaskbarLayout::measure();
+                        {
+                            let mut st = lock.lock().unwrap();
+                            st.result = Some((req_gen, layout));
+                        }
+                        if host_raw != 0 {
+                            unsafe { PostMessageW(host_raw as HWND, msg, 0, 0); }
+                        }
+                    }
+                }
+            }));
+        }
+        let (lock, cv) = &*self.shared;
+        if let Ok(mut st) = lock.lock() {
+            st.pending_request = Some((gen, host as usize, done_msg));
+            cv.notify_one();
+        }
+    }
+
+    pub fn take_result(&self) -> Option<(i32, TaskbarLayout)> {
+        self.shared.0.lock().ok().and_then(|mut st| st.result.take())
+    }
+
+    pub fn shutdown(&mut self) {
+        if let Some(handle) = self.worker.take() {
+            let (lock, cv) = &*self.shared;
+            if let Ok(mut st) = lock.lock() {
+                st.shutdown = true;
+                st.pending_request = None;
+                cv.notify_one();
+            }
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for CompactMeasurer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }

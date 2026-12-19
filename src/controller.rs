@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use crate::autohide::{self, RepairResult, TaskbarAutoHide, TaskbarPosition};
 use crate::backdrop::{BackdropMode, BackdropStatus, ShellThemeConfig, TaskbarBackdrop};
-use crate::compact::{CompactTaskbar, TaskbarLayout};
-use crate::overlay::TaskbarOverlay;
+use crate::compact::{CompactMeasurer, CompactTaskbar, TaskbarLayout};
+use crate::overlay::{TaskbarOverlay, PREVIEW_TIMER_ID};
 use crate::palette::{
     surface_from_slot, GlassLevels, StudioCommand, SurfaceColors, SwatchPalette,
     SURFACE_START_FOLDERS, SURFACE_START_PINNED, SURFACE_TASKBAR,
@@ -97,10 +97,12 @@ pub struct TaskbarController {
     overlay_timer: Win32Timer,
 
     measured_layout: Option<TaskbarLayout>,
-    pending_layout: Arc<Mutex<Option<(i32, TaskbarLayout)>>>,
+    measurer: CompactMeasurer,
     pending_repair: Arc<Mutex<Option<RepairResult>>>,
     measuring: bool,
     compact_steady_ticks: i32,
+    overlay_idle_ticks: i32,
+    trimmed_after_settle: bool,
     repair_generation: i32,
     resetting_auto_hide: bool,
     restore_auto_hide_after_overlay: bool,
@@ -144,14 +146,16 @@ impl TaskbarController {
             overlay: TaskbarOverlay::new(),
             compact_timer: Win32Timer::new(COMPACT_TIMER_ID, 550),
             reveal_timer: Win32Timer::new(REVEAL_TIMER_ID, 80),
-            backdrop_timer: Win32Timer::new(BACKDROP_TIMER_ID, 1500),
+            backdrop_timer: Win32Timer::new(BACKDROP_TIMER_ID, 2000),
             save_timer: Win32Timer::new(SAVE_TIMER_ID, 300),
             overlay_timer: Win32Timer::new(OVERLAY_TIMER_ID, 250),
             measured_layout: None,
-            pending_layout: Arc::new(Mutex::new(None)),
+            measurer: CompactMeasurer::new(),
             pending_repair: Arc::new(Mutex::new(None)),
             measuring: false,
             compact_steady_ticks: 0,
+            overlay_idle_ticks: 0,
+            trimmed_after_settle: false,
             repair_generation: 0,
             resetting_auto_hide: false,
             restore_auto_hide_after_overlay: false,
@@ -250,6 +254,7 @@ impl TaskbarController {
             BACKDROP_TIMER_ID => self.refresh_backdrop(false),
             SAVE_TIMER_ID => self.save_pending_settings(),
             OVERLAY_TIMER_ID => self.refresh_overlay(),
+            PREVIEW_TIMER_ID if self.overlay_taskbar => self.overlay.update_preview(),
             _ => {}
         }
     }
@@ -287,8 +292,25 @@ impl TaskbarController {
         self.synchronize_auto_hide();
     }
 
+    pub fn on_move_size(&mut self, window: HWND, started: bool) {
+        if self.overlay_taskbar {
+            self.overlay_idle_ticks = 0;
+            self.overlay_timer.set_interval(250);
+            self.overlay.move_size(window, started);
+        }
+    }
+
     fn refresh_overlay(&mut self) {
-        self.overlay.apply(self.overlay_taskbar, self.backdrop.native_taskbar_effects_active);
+        let active = self.overlay.apply(self.host_window, self.overlay_taskbar, self.backdrop.native_taskbar_effects_active);
+        if active {
+            self.overlay_idle_ticks = 0;
+            self.overlay_timer.set_interval(250);
+        } else {
+            if self.overlay_idle_ticks < 4 { self.overlay_idle_ticks += 1; }
+            if self.overlay_idle_ticks >= 4 {
+                self.overlay_timer.set_interval(1000);
+            }
+        }
     }
 
     pub fn set_compact(&mut self, enabled: bool) {
@@ -438,8 +460,23 @@ impl TaskbarController {
     }
 
     pub fn on_shell_window_shown(&mut self, hwnd: HWND) {
-        if self.theme_file_explorer && !self.explorer_high_contrast {
+        if self.theme_file_explorer && !self.explorer_high_contrast
+            || self.theme_windows_settings
+            || self.theme_start_menu
+        {
             self.backdrop.on_shell_window_shown(hwnd);
+        }
+        if self.overlay_taskbar {
+            self.overlay_idle_ticks = 0;
+            self.overlay_timer.set_interval(250);
+        }
+    }
+
+    pub fn on_shell_taskbar_changed(&mut self) {
+        if self.compact && self.compact_timer.enabled && self.compact_steady_ticks >= 3 {
+            // Wake compact measurement swiftly when taskbar buttons are added or removed.
+            self.compact_steady_ticks = 0;
+            self.compact_timer.set_interval(250);
         }
     }
 
@@ -499,6 +536,7 @@ impl TaskbarController {
         self.repair = if restart_confirmed { RepairResult::Restarting } else { RepairResult::Checking };
         self.repair_generation = self.repair_generation.wrapping_add(1);
         self.compact_timer.stop();
+        self.measurer.shutdown();
         self.reveal_timer.stop();
         self.backdrop_timer.stop();
         self.recovery.end_recovery(true);
@@ -568,23 +606,19 @@ impl TaskbarController {
                 self.apply_layout(Some(&pos));
                 return;
             }
+            // Fast local HRGN check (<5µs): if Windows externally reset Shell_TrayWnd's HRGN,
+            // snap compact mode right back immediately without waiting for UI Automation.
+            if self.measured_layout.is_some() && !self.taskbar.is_intact(pos.window) {
+                self.apply_layout_detail(Some(&pos));
+            }
         }
         self.measuring = true;
-        let gen = self.repair_generation;
-        let host_raw = self.host_window as usize;
-        let slot = Arc::clone(&self.pending_layout);
-        thread::spawn(move || {
-            let layout = TaskbarLayout::measure();
-            if let Ok(mut g) = slot.lock() { *g = Some((gen, layout)); }
-            if host_raw != 0 {
-                unsafe { PostMessageW(host_raw as HWND, WM_ASYNC_COMPACT_DONE, 0, 0); }
-            }
-        });
+        self.measurer.request(self.repair_generation, self.host_window, WM_ASYNC_COMPACT_DONE);
     }
 
     pub fn on_async_compact_done(&mut self) {
         self.measuring = false;
-        let Some((gen, layout)) = self.pending_layout.lock().ok().and_then(|mut g| g.take()) else { return; };
+        let Some((gen, layout)) = self.measurer.take_result() else { return; };
         if !self.compact_timer.enabled || gen != self.repair_generation { return; }
         let pos = TaskbarPosition::read();
         if let Some(ref p) = pos {
@@ -600,7 +634,7 @@ impl TaskbarController {
         self.layout_unavailable = !applied;
         if self.layout_unavailable {
             self.compact_steady_ticks = 0;
-            self.compact_timer.set_interval(550);
+            self.compact_timer.set_interval(900);
             self.taskbar.restore();
             self.measured_layout = None;
         } else if region_changed {
@@ -608,7 +642,15 @@ impl TaskbarController {
             self.compact_timer.set_interval(450);
         } else {
             if self.compact_steady_ticks < 3 { self.compact_steady_ticks += 1; }
-            if self.compact_steady_ticks >= 3 { self.compact_timer.set_interval(900); }
+            if self.compact_steady_ticks >= 3 {
+                // Shell hook events wake compact updates within 250ms whenever apps open or close;
+                // steady-state polling only needs a low-cadence safety sweep (5s).
+                self.compact_timer.set_interval(5000);
+                if !self.trimmed_after_settle {
+                    self.trimmed_after_settle = true;
+                    trim_process_memory();
+                }
+            }
         }
     }
 
@@ -735,6 +777,7 @@ impl TaskbarController {
 
     pub fn dispose(&mut self) {
         self.compact_timer.stop();
+        self.measurer.shutdown();
         self.reveal_timer.stop();
         self.backdrop_timer.stop();
         self.overlay_timer.stop();
