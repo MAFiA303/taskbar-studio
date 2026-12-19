@@ -6,7 +6,7 @@ use std::thread::{self, JoinHandle};
 use crate::autohide::TaskbarPosition;
 use crate::win32::{
     clear_window_gdi_surface, find_window, find_window_ex, get_dpi_for_window, get_window_pid,
-    utf16, window_bounds, CoCreateInstance, CoInitializeEx, CombineRgn, CreateRectRgn,
+    utf16, window_bounds, CoCreateInstance, CoInitializeEx, CoUninitialize, CombineRgn, CreateRectRgn,
     CreateRoundRectRgn, DeleteObject, EqualRgn, GetWindowRgn, PostMessageW, ScreenRect,
     SetWindowRgn, SysAllocStringLen, SysFreeString, SysStringLen, GUID, HRESULT, HRGN, HWND,
 };
@@ -23,7 +23,7 @@ pub struct TaskbarLayout {
 unsafe impl Send for TaskbarLayout {}
 
 impl TaskbarLayout {
-    pub fn measure() -> Self {
+    fn measure(uia: &mut native_uia::UiaState) -> Self {
         let window = find_window(Some("Shell_TrayWnd"), None);
         let mut layout = Self {
             window,
@@ -50,7 +50,7 @@ impl TaskbarLayout {
         let mut found_app = false;
         let mut sections = Vec::with_capacity(16);
 
-        if !native_uia::try_read_repeater_children(window, layout.bounds, &mut sections, &mut found_app, &mut found_tray) {
+        if !native_uia::try_read_repeater_children(uia, window, layout.bounds, &mut sections, &mut found_app, &mut found_tray) {
             layout.unavailable_reason = Some("Windows hasn't exposed the taskbar buttons yet. The full bar is visible.");
             return layout;
         }
@@ -63,10 +63,6 @@ impl TaskbarLayout {
         }
         layout.sections = Some(Self::fit_sections(&mut sections, layout.bounds, (14.0 * layout.scale).round()));
         layout
-    }
-
-    pub fn release_session() {
-        native_uia::reset();
     }
 
     pub fn fits(&self, position: &TaskbarPosition) -> bool {
@@ -163,7 +159,8 @@ mod native_uia {
         }
     }
 
-    struct UiaState {
+    pub(super) struct UiaState {
+        com_initialized: bool,
         uia: *mut c_void,
         raw_cond: *mut c_void,
         true_cond: *mut c_void,
@@ -173,11 +170,20 @@ mod native_uia {
         cached_repeater: *mut c_void,
         cached_taskbar_hwnd: HWND,
     }
-    unsafe impl Send for UiaState {}
+
+    impl Drop for UiaState {
+        fn drop(&mut self) {
+            unsafe {
+                self.reset();
+                if self.com_initialized { CoUninitialize(); }
+            }
+        }
+    }
 
     impl UiaState {
-        const fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self {
+                com_initialized: false,
                 uia: null_mut(),
                 raw_cond: null_mut(),
                 true_cond: null_mut(),
@@ -207,7 +213,10 @@ mod native_uia {
                 return true;
             }
             self.reset();
-            let _ = CoInitializeEx(null_mut(), 0); // COINIT_MULTITHREADED
+            if !self.com_initialized {
+                if CoInitializeEx(null_mut(), 0) < 0 { return false; } // COINIT_MULTITHREADED
+                self.com_initialized = true;
+            }
 
             let clsid8 = GUID { data1: 0xe22ad333, data2: 0xb25f, data3: 0x460c, data4: [0x83, 0xd0, 0x05, 0x81, 0x10, 0x73, 0x95, 0xc9] };
             let clsid7 = GUID { data1: 0xff48dba4, data2: 0x60ef, data3: 0x4201, data4: [0xaa, 0x87, 0x54, 0x10, 0x3e, 0xef, 0x59, 0x4e] };
@@ -282,22 +291,14 @@ mod native_uia {
         }
     }
 
-    static STATE: Mutex<UiaState> = Mutex::new(UiaState::new());
-
-    pub fn reset() {
-        if let Ok(mut st) = STATE.lock() {
-            unsafe { st.reset(); }
-        }
-    }
-
-    pub fn try_read_repeater_children(
+    pub(super) fn try_read_repeater_children(
+        st: &mut UiaState,
         taskbar_hwnd: HWND,
         bar_bounds: ScreenRect,
         sections: &mut Vec<ScreenRect>,
         found_app: &mut bool,
         found_tray: &mut bool,
     ) -> bool {
-        let Ok(mut st) = STATE.lock() else { return false; };
         unsafe {
             if !st.ensure_init() { return false; }
 
@@ -568,6 +569,7 @@ fn union_piece(result: HRGN, piece: HRGN) -> bool {
     ok
 }
 
+#[derive(Default)]
 struct MeasureState {
     pending_request: Option<(i32, usize, u32)>, // (gen, host_hwnd, done_msg)
     result: Option<(i32, TaskbarLayout)>,
@@ -584,14 +586,7 @@ pub struct CompactMeasurer {
 impl CompactMeasurer {
     pub fn new() -> Self {
         Self {
-            shared: Arc::new((
-                Mutex::new(MeasureState {
-                    pending_request: None,
-                    result: None,
-                    shutdown: false,
-                }),
-                Condvar::new(),
-            )),
+            shared: Arc::default(),
             worker: None,
         }
     }
@@ -600,6 +595,9 @@ impl CompactMeasurer {
         if self.worker.is_none() {
             let shared = Arc::clone(&self.shared);
             self.worker = Some(thread::spawn(move || {
+                // COM initialization, automation caches and release all belong
+                // to this worker, including when Compact is turned off and on.
+                let mut uia = native_uia::UiaState::new();
                 let (lock, cv) = &*shared;
                 loop {
                     let req = {
@@ -611,9 +609,10 @@ impl CompactMeasurer {
                         st.pending_request.take()
                     };
                     if let Some((req_gen, host_raw, msg)) = req {
-                        let layout = TaskbarLayout::measure();
+                        let layout = TaskbarLayout::measure(&mut uia);
                         {
                             let mut st = lock.lock().unwrap();
+                            if st.shutdown { break; }
                             st.result = Some((req_gen, layout));
                         }
                         if host_raw != 0 {
@@ -643,6 +642,9 @@ impl CompactMeasurer {
                 cv.notify_one();
             }
             let _ = handle.join();
+            // Discard a result posted before shutdown and start the next
+            // session with a fresh queue after a repair or Explorer restart.
+            self.shared = Arc::default();
         }
     }
 }
@@ -650,5 +652,27 @@ impl CompactMeasurer {
 impl Drop for CompactMeasurer {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_worker_can_measure_again_after_shutdown() {
+        let mut worker = CompactMeasurer::new();
+        for generation in [1, 2] {
+            worker.request(generation, null_mut(), 0);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let result = loop {
+                if let Some((done, _)) = worker.take_result() { break done; }
+                assert!(!worker.worker.as_ref().unwrap().is_finished(), "compact worker exited before measuring");
+                assert!(std::time::Instant::now() < deadline, "compact worker did not respond");
+                thread::sleep(std::time::Duration::from_millis(5));
+            };
+            assert_eq!(result, generation);
+            worker.shutdown();
+        }
     }
 }

@@ -2112,18 +2112,12 @@ unsafe fn free_mem<T>(ptr: *mut T) {
 // Open-Addressing Node Table (handle -> parent + flags)
 // ============================================================================
 
-#[derive(Copy, Clone)]
-struct NodeEntry {
-    handle: u64,
-    parent: u64,
-    flags: u8,
-    state: u8,
-}
-
+// Zero is never a visual handle. Separate arrays avoid padding every pair of
+// 64-bit handles to 24 bytes and keep probes on the keys until we find a match.
 struct NodeMap {
-    entries: [NodeEntry; MAX_NODES],
-    count: usize,
-    tombstones: usize,
+    handles: [u64; MAX_NODES],
+    parents: [u64; MAX_NODES],
+    flags: [u8; MAX_NODES],
 }
 
 // Classify only background candidates. Folder popups can live in their own
@@ -2173,44 +2167,33 @@ impl NodeMap {
         (h as usize) & (MAX_NODES - 1)
     }
 
-    fn insert(&mut self, handle: u64, parent: u64, flags: u8) {
-        if handle == 0 { return; }
-        if self.count + self.tombstones > (MAX_NODES * 3) / 4 {
-            self.rehash();
-        }
+    // Return the matching slot or the first free one. Even a completely full
+    // table has a bounded search and still accepts updates to existing nodes.
+    fn slot(&self, handle: u64) -> Option<usize> {
+        if handle == 0 { return None; }
         let mut idx = Self::hash(handle);
-        let mut first_tomb = None;
         for _ in 0..MAX_NODES {
-            let e = &mut self.entries[idx];
-            if e.state == 0 {
-                let target = first_tomb.unwrap_or(idx);
-                if first_tomb.is_some() { self.tombstones -= 1; }
-                self.entries[target] = NodeEntry { handle, parent, flags, state: 1 };
-                self.count += 1;
-                return;
-            } else if e.state == 1 && e.handle == handle {
-                if parent != 0 { e.parent = parent; }
-                e.flags |= flags;
-                return;
-            } else if e.state == 2 && first_tomb.is_none() {
-                first_tomb = Some(idx);
-            }
+            if self.handles[idx] == 0 || self.handles[idx] == handle { return Some(idx); }
             idx = (idx + 1) & (MAX_NODES - 1);
+        }
+        None
+    }
+
+    fn insert(&mut self, handle: u64, parent: u64, flags: u8) {
+        let Some(i) = self.slot(handle) else { return; };
+        if self.handles[i] == 0 {
+            self.handles[i] = handle;
+            self.parents[i] = parent;
+            self.flags[i] = flags;
+        } else {
+            if parent != 0 { self.parents[i] = parent; }
+            self.flags[i] |= flags;
         }
     }
 
     fn get(&self, handle: u64) -> Option<(u64, u8)> {
-        if handle == 0 { return None; }
-        let mut idx = Self::hash(handle);
-        for _ in 0..MAX_NODES {
-            let e = &self.entries[idx];
-            if e.state == 0 { return None; }
-            if e.state == 1 && e.handle == handle {
-                return Some((e.parent, e.flags));
-            }
-            idx = (idx + 1) & (MAX_NODES - 1);
-        }
-        None
+        let i = self.slot(handle)?;
+        (self.handles[i] != 0).then(|| (self.parents[i], self.flags[i]))
     }
 
     // A missing ancestor can arrive after the child. Keep that candidate pending,
@@ -2243,44 +2226,29 @@ impl NodeMap {
     }
 
     fn remove(&mut self, handle: u64) {
-        if handle == 0 { return; }
-        let mut idx = Self::hash(handle);
-        for _ in 0..MAX_NODES {
-            let e = &mut self.entries[idx];
-            if e.state == 0 { return; }
-            if e.state == 1 && e.handle == handle {
-                e.state = 2;
-                self.count -= 1;
-                self.tombstones += 1;
-                return;
+        let Some(mut hole) = self.slot(handle) else { return; };
+        if self.handles[hole] == 0 { return; }
+        // Backward-shift deletion. Move only keys whose probe path crosses
+        // the hole, including clusters that wrap around the end of the table.
+        let mask = MAX_NODES - 1;
+        let mut i = hole;
+        for _ in 1..MAX_NODES {
+            i = (i + 1) & mask;
+            let key = self.handles[i];
+            if key == 0 { break; }
+            let home = Self::hash(key);
+            if (hole.wrapping_sub(home) & mask) < (i.wrapping_sub(home) & mask) {
+                self.handles[hole] = key;
+                self.parents[hole] = self.parents[i];
+                self.flags[hole] = self.flags[i];
+                hole = i;
             }
-            idx = (idx + 1) & (MAX_NODES - 1);
         }
+        self.handles[hole] = 0;
     }
 
     fn clear(&mut self) {
-        for e in self.entries.iter_mut() {
-            e.state = 0;
-        }
-        self.count = 0;
-        self.tombstones = 0;
-    }
-
-    fn rehash(&mut self) {
-        unsafe {
-            let tmp = alloc_zeroed::<NodeMap>();
-            if tmp.is_null() {
-                self.clear();
-                return;
-            }
-            for e in self.entries.iter() {
-                if e.state == 1 {
-                    (*tmp).insert(e.handle, e.parent, e.flags);
-                }
-            }
-            core::ptr::copy_nonoverlapping(tmp, self as *mut NodeMap, 1);
-            free_mem(tmp);
-        }
+        self.handles.fill(0);
     }
 }
 

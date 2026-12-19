@@ -10,12 +10,12 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/100%25_Pure_Rust-Zero_Dependencies-B3154D?style=flat-square" alt="100% Pure Rust" />
-  <img src="https://img.shields.io/badge/Footprint-~4_MB_RAM_%C2%B7_0%25_Idle_CPU-5C3AB8?style=flat-square" alt="Low impact: ~4 MB RAM, 0% idle CPU" />
+  <img src="https://img.shields.io/badge/Native-Win32-5C3AB8?style=flat-square" alt="Native Win32" />
   <img src="https://img.shields.io/badge/Privacy-100%25_Offline_%C2%B7_No_Data_Collected-1E7E4E?style=flat-square" alt="100% Offline, No Data Collected" />
 </p>
 
 <p align="center">
-  <a href="https://github.com/MAFiA303/taskbar-studio/releases"><b>Download <code>Taskbar Studio.exe</code></b></a> · ~587 KB portable binary · No installer or admin rights required
+  <a href="https://github.com/MAFiA303/taskbar-studio/releases/latest/download/Taskbar.Studio.exe"><b>Download <code>Taskbar.Studio.exe</code></b></a> · ~600 KB portable binary · No installer or admin rights required
 </p>
 
 <table>
@@ -25,8 +25,8 @@
       Native Win32 + Direct2D executable with zero external crates and no <code>.NET</code>, Electron, or WebView2 runtime.
     </td>
     <td width="33%" valign="top">
-      <b>Ultra-Low Impact</b><br />
-      ~4 MB total background RAM and 0% idle CPU. The Settings UI runs in a separate process and frees its memory when closed.
+      <b>Lightweight tray app</b><br />
+      The settings window runs in a separate process that exits when you close or minimize it. <a href="#measure-cpu-and-memory">Measure CPU and memory on your PC.</a>
     </td>
     <td width="33%" valign="top">
       <b>No Data Collected</b><br />
@@ -79,3 +79,11 @@ Requires Rust (`x86_64-pc-windows-gnu`) — no `.NET`, no external crates, and n
 .\build.ps1
 .\tests\test.ps1
 ```
+
+## Measure CPU and memory
+
+Start Taskbar Studio, close its settings window and let the taskbar settle. Run `.\tests\measure.ps1` in PowerShell for a 60-second sample. Repeat with the same features enabled to compare builds.
+
+CPU is averaged over the sample as a percentage of the whole PC. Memory is a snapshot at the end. **Private WS** shows RAM unique to each process. **WS** includes shared pages, which can appear in multiple processes. **Commit** shows private committed memory, including pages that may be outside RAM.
+
+The script measures Taskbar Studio processes running when sampling starts. It excludes work inside Explorer, Start and Windows Settings, and helpers that start during the sample.

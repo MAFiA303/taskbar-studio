@@ -1,5 +1,48 @@
 use super::*;
 
+#[test]
+fn large_visual_trees_keep_all_nodes_without_rebuilding_the_table() {
+    // Each host gets a table. Keep the full 8,192 handles in 136 KiB.
+    assert_eq!(MAX_NODES, 8192);
+    assert!(size_of::<NodeMap>() <= 136 * 1024, "node table uses {} bytes", size_of::<NodeMap>());
+    let mut nodes: NodeMap = unsafe { zeroed() };
+    for i in 1..=8192 {
+        nodes.insert(i, i - 1, 1);
+    }
+    nodes.insert(6146, 0, 4);
+    assert_eq!(nodes.get(6146), Some((6145, 5)));
+    nodes.insert(8193, 1, 1);
+    assert_eq!(nodes.get(8193), None);
+    for i in (1..=8192).step_by(3) {
+        nodes.remove(i);
+        assert_eq!(nodes.get(i), None);
+    }
+    for i in 1..=8192 {
+        if i % 3 == 1 {
+            nodes.insert(i, u64::MAX, 0xff);
+        }
+    }
+    for i in 1..=8192 {
+        let expected = if i % 3 == 1 { (u64::MAX, 0xff) }
+            else if i == 6146 { (6145, 5) } else { (i - 1, 1) };
+        assert_eq!(nodes.get(i), Some(expected), "lost node {i}");
+    }
+}
+
+#[test]
+fn deleting_a_visual_from_a_wrapped_cluster_preserves_its_neighbors() {
+    let mut nodes: NodeMap = unsafe { zeroed() };
+    let keys: Vec<u64> = (1..).filter(|&i| NodeMap::hash(i) == 8191).take(4).collect();
+    for &i in &keys { nodes.insert(i, i + 42, 7); }
+    nodes.remove(keys[1]);
+    nodes.remove(keys[0]);
+    nodes.remove(keys[0]);
+    assert_eq!(nodes.get(keys[1]), None);
+    for &i in &keys[2..] { assert_eq!(nodes.get(i), Some((i + 42, 7))); }
+    nodes.clear();
+    assert_eq!(nodes.get(keys[3]), None);
+}
+
 fn classify(ty: &str, name: &str) -> (u8, u8) {
     let ty: Vec<u16> = ty.encode_utf16().chain([0]).collect();
     let name: Vec<u16> = name.encode_utf16().chain([0]).collect();

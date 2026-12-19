@@ -249,7 +249,7 @@ impl TaskbarController {
 
     pub fn on_timer(&mut self, id: usize) {
         match id {
-            COMPACT_TIMER_ID => self.refresh_compact(),
+            COMPACT_TIMER_ID if self.compact_timer.enabled => self.refresh_compact(),
             REVEAL_TIMER_ID => self.watch_reveal(),
             BACKDROP_TIMER_ID => self.refresh_backdrop(false),
             SAVE_TIMER_ID => self.save_pending_settings(),
@@ -321,8 +321,7 @@ impl TaskbarController {
             self.refresh_compact();
         } else {
             self.taskbar.restore();
-            TaskbarLayout::release_session();
-            self.measured_layout = None;
+            self.stop_compact_measurement();
             self.layout_unavailable = false;
             trim_process_memory();
         }
@@ -472,8 +471,14 @@ impl TaskbarController {
         }
     }
 
-    pub fn on_shell_taskbar_changed(&mut self) {
+    pub fn on_shell_taskbar_changed(&mut self, redraw_only: bool) {
         if self.compact && self.compact_timer.enabled && self.compact_steady_ticks >= 3 {
+            if redraw_only {
+                // Titles and icons can change continuously. Coalesce these into a
+                // single check and only start settling if the region actually moved.
+                self.compact_timer.set_interval(1000);
+                return;
+            }
             // Wake compact measurement swiftly when taskbar buttons are added or removed.
             self.compact_steady_ticks = 0;
             self.compact_timer.set_interval(250);
@@ -483,9 +488,9 @@ impl TaskbarController {
     pub fn on_taskbar_created(&mut self) {
         if !self.overlay_taskbar { self.restore_auto_hide_after_overlay(); }
         restore_legacy_taskbar_opacity();
-        TaskbarLayout::release_session();
+        self.stop_compact_measurement();
         self.backdrop.on_taskbar_created();
-        if self.compact { self.refresh_compact(); }
+        if self.compact_timer.enabled { self.refresh_compact(); }
         self.refresh_backdrop(true);
         if self.overlay_taskbar { self.refresh_overlay(); }
     }
@@ -536,7 +541,7 @@ impl TaskbarController {
         self.repair = if restart_confirmed { RepairResult::Restarting } else { RepairResult::Checking };
         self.repair_generation = self.repair_generation.wrapping_add(1);
         self.compact_timer.stop();
-        self.measurer.shutdown();
+        self.stop_compact_measurement();
         self.reveal_timer.stop();
         self.backdrop_timer.stop();
         self.recovery.end_recovery(true);
@@ -597,6 +602,14 @@ impl TaskbarController {
         }
     }
 
+    fn stop_compact_measurement(&mut self) {
+        self.measurer.shutdown();
+        self.measuring = false;
+        self.measured_layout = None;
+        self.compact_steady_ticks = 0;
+        self.compact_timer.set_interval(550);
+    }
+
     fn refresh_compact(&mut self) {
         if self.measuring { return; }
         if let Some(pos) = TaskbarPosition::read() {
@@ -617,8 +630,8 @@ impl TaskbarController {
     }
 
     pub fn on_async_compact_done(&mut self) {
-        self.measuring = false;
         let Some((gen, layout)) = self.measurer.take_result() else { return; };
+        self.measuring = false;
         if !self.compact_timer.enabled || gen != self.repair_generation { return; }
         let pos = TaskbarPosition::read();
         if let Some(ref p) = pos {
@@ -777,7 +790,7 @@ impl TaskbarController {
 
     pub fn dispose(&mut self) {
         self.compact_timer.stop();
-        self.measurer.shutdown();
+        self.stop_compact_measurement();
         self.reveal_timer.stop();
         self.backdrop_timer.stop();
         self.overlay_timer.stop();
@@ -788,7 +801,6 @@ impl TaskbarController {
         self.backdrop.dispose();
         restore_legacy_taskbar_opacity();
         self.taskbar.restore();
-        TaskbarLayout::release_session();
         if self.resetting_auto_hide { set_taskbar_auto_hide(true); }
         self.recovery.end_recovery(true);
     }
@@ -797,6 +809,34 @@ impl TaskbarController {
 impl Drop for TaskbarController {
     fn drop(&mut self) {
         self.dispose();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_redraws_do_not_restart_compact_settling_or_delay_window_events() {
+        let mut c = TaskbarController::new(PathBuf::new());
+        c.compact = true;
+        c.compact_timer.set_enabled(true);
+        c.compact_timer.set_interval(5000);
+        c.compact_steady_ticks = 3;
+        for _ in 0..100 { c.on_shell_taskbar_changed(true); }
+        assert_eq!(c.compact_steady_ticks, 3, "redraws restarted three full UI Automation scans");
+        assert_eq!(c.compact_timer.interval_ms, 1000);
+        c.on_shell_taskbar_changed(false);
+        c.on_shell_taskbar_changed(true);
+        assert_eq!(c.compact_timer.interval_ms, 250);
+        assert_eq!(c.compact_steady_ticks, 0);
+    }
+
+    #[test]
+    fn stale_timer_after_disabling_compact_does_not_start_a_worker() {
+        let mut c = TaskbarController::new(PathBuf::new());
+        c.on_timer(COMPACT_TIMER_ID);
+        assert!(!c.measuring);
     }
 }
 

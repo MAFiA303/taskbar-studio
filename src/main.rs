@@ -348,6 +348,16 @@ mod tests {
     }
 
     #[test]
+    fn settings_window_does_not_allocate_a_second_full_size_bitmap() {
+        let source = include_str!("studio_ui.rs");
+        let live = source.split_once("struct SettingsWindow {").unwrap().1
+            .split_once("pub fn render_offscreen_bgra").unwrap().0;
+        assert!(live.contains("BeginPaint("));
+        assert!(!live.contains("CreateDIBSection("), "Direct2D already buffers the entire frame");
+        assert!(!live.contains("BitBlt("), "avoid a second full-frame copy per repaint");
+    }
+
+    #[test]
     fn direct2d_five_tab_shell_ui_and_popups() {
         let mut st = StudioState::new(false);
         st.connected = true;

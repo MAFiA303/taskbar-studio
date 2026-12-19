@@ -20,14 +20,13 @@ use crate::startup;
 use crate::theme::{hex_of, RgbColor, ThemeStore};
 use crate::win32::{
     create_icon_from_ico_bytes, enable_dark_caption, get_dpi_for_window, trim_process_memory,
-    utf16, BeginPaint, BitBlt, CloseClipboard, CreateCompatibleDC, CreateDIBSection,
-    CreateWindowExW, DefWindowProcW, DeleteDC, DeleteObject, DestroyIcon, DestroyWindow,
+    utf16, BeginPaint, CloseClipboard, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
     DispatchMessageW, DrawIconEx, EmptyClipboard, EndPaint, GetClientRect, GetClipboardData,
     GetKeyState, GetMessageW, GetModuleHandleW, GetSystemMetrics, GlobalAlloc, GlobalLock,
     GlobalUnlock, InvalidateRect, KillTimer, LoadCursorW, LoadIconW, MessageBoxW, OpenClipboard,
-    PostQuitMessage, RegisterClassExW, ReleaseCapture, SelectObject, SetCapture, SetClipboardData,
+    PostQuitMessage, RegisterClassExW, ReleaseCapture, SetCapture, SetClipboardData,
     SetCursor, SetTimer, ShowWindow, SystemParametersInfoW, TranslateMessage, UpdateWindow,
-    BITMAPINFOHEADER, DWORD, HBITMAP, HDC, HICON, HWND, LPARAM, LRESULT, MSG, PAINTSTRUCT, RECT,
+    DWORD, HDC, HICON, HWND, LPARAM, LRESULT, MSG, PAINTSTRUCT, RECT,
     UINT, WNDCLASSEXW, WPARAM,
 };
 
@@ -1726,65 +1725,28 @@ struct SettingsWindow {
     hwnd: HWND,
     icon: HICON,
     owns_icon: bool,
-    dib_dc: HDC,
-    dib_bmp: HBITMAP,
-    dib_old: *mut c_void,
-    dib_w: i32,
-    dib_h: i32,
+}
+
+impl StudioState {
+    fn draw_frame(&mut self, d2d: &mut D2dContext, dc: HDC, icon: HICON, w: i32, h: i32) -> bool {
+        // The Direct2D DC target buffers the frame until EndDraw. Bind the
+        // destination directly to avoid a second 32-bit bitmap and copy.
+        if !d2d.begin_draw(dc, w, h, self.dpi) { return false; }
+        self.paint(d2d);
+        if !d2d.end_draw() { return false; }
+        if !icon.is_null() {
+            let scale = self.dpi / 96.0;
+            let ir = self.icon_rect;
+            let ix = (ir.left * scale).round() as i32;
+            let iy = (ir.top * scale).round() as i32;
+            let isz = (ir.width() * scale).round() as i32;
+            unsafe { DrawIconEx(dc, ix, iy, icon, isz, isz, 0, null_mut(), 0x0003); }
+        }
+        true
+    }
 }
 
 impl SettingsWindow {
-    fn ensure_backbuffer(&mut self, w: i32, h: i32, screen_dc: HDC) -> bool {
-        if w <= 0 || h <= 0 { return false; }
-        if self.dib_w == w && self.dib_h == h && !self.dib_dc.is_null() { return true; }
-        self.free_backbuffer();
-        unsafe {
-            let mem = CreateCompatibleDC(screen_dc);
-            if mem.is_null() { return false; }
-            let bmi = BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as DWORD,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: 0,
-                biSizeImage: 0,
-                biXPelsPerMeter: 0,
-                biYPelsPerMeter: 0,
-                biClrUsed: 0,
-                biClrImportant: 0,
-            };
-            let mut bits: *mut c_void = null_mut();
-            let bmp = CreateDIBSection(mem, &bmi, 0, &mut bits, null_mut(), 0);
-            if bmp.is_null() {
-                DeleteDC(mem);
-                return false;
-            }
-            let old = SelectObject(mem, bmp);
-            self.dib_dc = mem;
-            self.dib_bmp = bmp;
-            self.dib_old = old;
-            self.dib_w = w;
-            self.dib_h = h;
-            true
-        }
-    }
-
-    fn free_backbuffer(&mut self) {
-        unsafe {
-            if !self.dib_dc.is_null() {
-                if !self.dib_old.is_null() { SelectObject(self.dib_dc, self.dib_old); }
-                if !self.dib_bmp.is_null() { DeleteObject(self.dib_bmp); }
-                DeleteDC(self.dib_dc);
-            }
-        }
-        self.dib_dc = null_mut();
-        self.dib_bmp = null_mut();
-        self.dib_old = null_mut();
-        self.dib_w = 0;
-        self.dib_h = 0;
-    }
-
     fn render(&mut self, hdc: HDC) {
         let mut rc = RECT::default();
         unsafe { GetClientRect(self.hwnd, &mut rc); }
@@ -1796,20 +1758,7 @@ impl SettingsWindow {
         self.state.client_w = pw as f32 / scale;
         self.state.client_h = ph as f32 / scale;
 
-        if !self.ensure_backbuffer(pw, ph, hdc) { return; }
-        if self.d2d.begin_draw(self.dib_dc, pw, ph, dpi) {
-            self.state.paint(&mut self.d2d);
-            self.d2d.end_draw();
-        }
-        // Draw crisp multi-resolution Mafium icon right into the DIB header
-        if !self.icon.is_null() {
-            let ir = self.state.icon_rect;
-            let ix = (ir.left * scale).round() as i32;
-            let iy = (ir.top * scale).round() as i32;
-            let isz = (ir.width() * scale).round() as i32;
-            unsafe { DrawIconEx(self.dib_dc, ix, iy, self.icon, isz, isz, 0, null_mut(), 0x0003); }
-        }
-        unsafe { BitBlt(hdc, 0, 0, pw, ph, self.dib_dc, 0, 0, 0x00CC_0020); } // SRCCOPY
+        self.state.draw_frame(&mut self.d2d, hdc, self.icon, pw, ph);
     }
 
     unsafe fn wnd_proc(&mut self, hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1967,7 +1916,6 @@ impl SettingsWindow {
                 KillTimer(hwnd, POLL_TIMER_ID);
                 KillTimer(hwnd, SLIDER_FLUSH_TIMER_ID);
                 self.state.flush_pending_slider();
-                self.free_backbuffer();
                 PostQuitMessage(0);
                 0
             }
@@ -2040,11 +1988,6 @@ pub fn run_settings() -> i32 {
         hwnd: null_mut(),
         icon,
         owns_icon,
-        dib_dc: null_mut(),
-        dib_bmp: null_mut(),
-        dib_old: null_mut(),
-        dib_w: 0,
-        dib_h: 0,
     };
     sw.state.dpi = dpi;
     ACTIVE_SETTINGS.with(|c| c.set(&mut sw as *mut SettingsWindow));
@@ -2082,6 +2025,7 @@ pub fn run_settings() -> i32 {
 
 #[cfg(test)]
 pub fn render_offscreen_bgra(state: &mut StudioState, width: i32, height: i32) -> Option<Vec<u8>> {
+    use crate::win32::{CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFOHEADER};
     let mut d2d = D2dContext::new()?;
     state.dpi = 96.0;
     state.client_w = width as f32;
@@ -2107,16 +2051,9 @@ pub fn render_offscreen_bgra(state: &mut StudioState, width: i32, height: i32) -
         let mut bits: *mut c_void = null_mut();
         let dib = CreateDIBSection(mdc, &bmi, 0, &mut bits, null_mut(), 0);
         let old = SelectObject(mdc, dib);
-        if d2d.begin_draw(mdc, width, height, 96.0) {
-            state.paint(&mut d2d);
-            d2d.end_draw();
-        }
-        if !icon.is_null() {
-            let ir = state.icon_rect;
-            DrawIconEx(mdc, ir.left as i32, ir.top as i32, icon, ir.width() as i32, ir.height() as i32, 0, null_mut(), 0x0003);
-            DestroyIcon(icon);
-        }
-        if !bits.is_null() {
+        let rendered = !bits.is_null() && state.draw_frame(&mut d2d, mdc, icon, width, height);
+        if !icon.is_null() { DestroyIcon(icon); }
+        if rendered {
             std::ptr::copy_nonoverlapping(bits as *const u8, pixels.as_mut_ptr(), pixels.len());
             for px in pixels.chunks_exact_mut(4) { px[3] = 255; }
         }
@@ -2124,6 +2061,7 @@ pub fn render_offscreen_bgra(state: &mut StudioState, width: i32, height: i32) -
         DeleteObject(dib);
         DeleteDC(mdc);
         crate::win32::ReleaseDC(null_mut(), sdc);
+        if !rendered { return None; }
     }
     Some(pixels)
 }

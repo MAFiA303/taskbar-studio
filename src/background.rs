@@ -279,7 +279,7 @@ impl BackgroundStudio {
                 self.controller.on_shell_window_shown(lp as HWND);
             }
             if matches!(wp, 1 | 2 | 6) {
-                self.controller.on_shell_taskbar_changed();
+                self.controller.on_shell_taskbar_changed(wp == 6);
             }
             return 0;
         }
