@@ -1383,7 +1383,7 @@ impl StudioState {
         let slot = Arc::clone(&self.pending_cleaner_result);
         let h_raw = hwnd as usize;
         std::thread::spawn(move || {
-            let res = cleaner::pause_selected(&targets, h_raw as HWND);
+            let res = cleaner::pause_shown(&targets, h_raw as HWND);
             let refreshed = cleaner::scan_targets();
             if let Ok(mut g) = slot.lock() { *g = Some((refreshed, Some(res))); }
             if h_raw != 0 {

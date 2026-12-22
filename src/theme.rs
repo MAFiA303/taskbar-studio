@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::thread;
@@ -78,11 +79,13 @@ pub fn save_text_atomic(content: &str, path: &Path) -> std::io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-    fs::write(&tmp, content.as_bytes())?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    match fs::rename(&tmp, path) {
+    let written = fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(content.as_bytes())?;
+        f.sync_all()
+    });
+    // The rename replaces the old file in one step. Deleting it first would leave a moment with
+    // no saved file at all.
+    match written.and_then(|()| fs::rename(&tmp, path)) {
         Ok(()) => Ok(()),
         Err(e) => {
             let _ = fs::remove_file(&tmp);

@@ -590,6 +590,137 @@ mod tests {
         assert_eq!(decoded[1].name, "Razer Game Manager Service 3");
     }
 
+    /// (pid, parent pid, exe name, start time)
+    type FakeProc = (u32, u32, &'static str, u64);
+
+    fn planned_closures(roots: &[u32], windows: &[u32], procs: &[FakeProc]) -> Vec<u32> {
+        use crate::cleaner::{plan_closures, OpenApps, ProcInfo};
+        let procs: std::collections::HashMap<u32, ProcInfo> = procs
+            .iter()
+            .map(|&(pid, parent_pid, exe, created)| {
+                (pid, ProcInfo { pid, parent_pid, exe_name: exe.into(), created, ..Default::default() })
+            })
+            .collect();
+        let open = OpenApps::find(&windows.iter().copied().collect(), &procs);
+        let mut plan = plan_closures(roots, &procs, &open);
+        plan.sort_unstable();
+        plan
+    }
+
+    #[test]
+    fn pause_leaves_apps_launched_by_a_tray_app_whole() {
+        // Discord sits in the tray. It opened the browser (window on 200) and a shell job.
+        let procs = [
+            (100, 1, "Discord.exe", 10), (101, 100, "Discord.exe", 11),
+            (200, 100, "chrome.exe", 20), (201, 200, "chrome.exe", 21), (202, 200, "crashpad.exe", 22),
+            (300, 100, "powershell.exe", 30), (301, 300, "node.exe", 31),
+        ];
+        assert_eq!(planned_closures(&[100], &[200], &procs), vec![100, 101]);
+        // Exe names are compared without regard to case, so the protected list can't be bypassed.
+        let shouting = [(100, 1, "Discord.exe", 10), (300, 100, "POWERSHELL.EXE", 30), (301, 300, "node.exe", 31)];
+        assert_eq!(planned_closures(&[100], &[], &shouting), vec![100]);
+    }
+
+    #[test]
+    fn pause_leaves_a_game_client_alone_while_its_game_or_window_is_open() {
+        let procs = [
+            (100, 1, "steam.exe", 10), (101, 100, "steamwebhelper.exe", 11),
+            (200, 100, "game.exe", 20), (201, 200, "gamehelper.exe", 21),
+        ];
+        assert_eq!(planned_closures(&[100, 101], &[200], &procs), Vec::<u32>::new(), "A game is running.");
+        assert_eq!(planned_closures(&[100, 101], &[101], &procs), Vec::<u32>::new(), "The client window is open.");
+        assert_eq!(planned_closures(&[100], &[], &procs[..2]), vec![100, 101], "Idle in the tray.");
+    }
+
+    #[test]
+    fn pause_rechecks_every_process_right_before_closing() {
+        let procs = [(100, 1, "Discord.exe", 10), (101, 100, "Discord.exe", 11), (400, 1, "Spotify.exe", 12)];
+        assert_eq!(planned_closures(&[100, 101, 400], &[100], &procs), vec![400], "Discord was opened after the scan.");
+        assert_eq!(planned_closures(&[400, 999], &[], &procs), vec![400], "Process 999 has already exited.");
+        // 500 started before its supposed parent, so Windows gave Discord a reused process ID.
+        let reused = [(100, 1, "Discord.exe", 50), (500, 100, "editor.exe", 5), (501, 500, "editorhelper.exe", 6)];
+        assert_eq!(planned_closures(&[100], &[], &reused), vec![100]);
+    }
+
+    #[test]
+    fn pause_uses_a_fresh_scan_but_only_the_rows_the_user_ticked() {
+        use crate::cleaner::{apply_shown_selection, AppTarget, SafetyTier};
+        let row = |id: &str, selected: bool, pids: &[u32]| AppTarget {
+            id: id.into(),
+            name: id.into(),
+            hint: String::new(),
+            safety: SafetyTier::Safe,
+            selected,
+            running_services: Vec::new(),
+            paused_services: Vec::new(),
+            running_pids: pids.to_vec(),
+            memory_mb: 1,
+            proc_count: 1,
+        };
+        let shown = [row("discord", true, &[100]), row("spotify", false, &[200]), row("epic", true, &[])];
+        let fresh = vec![
+            row("discord", true, &[150]), row("spotify", true, &[200]),
+            row("epic", true, &[300]), row("steam", true, &[400]),
+        ];
+        let picked: Vec<(String, Vec<u32>)> = apply_shown_selection(&shown, fresh)
+            .into_iter()
+            .filter(|t| t.selected)
+            .map(|t| (t.id, t.running_pids))
+            .collect();
+        assert_eq!(picked, vec![("discord".to_string(), vec![150])]);
+    }
+
+    #[test]
+    fn minimized_windows_count_as_open() {
+        use crate::cleaner::collect_open_window_pids;
+        // WS_VISIBLE | WS_MINIMIZE, with WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE to stay out of the way.
+        let window = unsafe {
+            CreateWindowExW(
+                0x0800_0080, utf16("STATIC").as_ptr(), utf16("Minimized test").as_ptr(), 0x3000_0000,
+                0, 0, 100, 100, null_mut(), null_mut(), null_mut(), null_mut(),
+            )
+        };
+        assert!(!window.is_null());
+        let open = collect_open_window_pids();
+        unsafe { DestroyWindow(window); }
+        assert!(open.contains(&unsafe { crate::win32::GetCurrentProcessId() }));
+    }
+
+    #[test]
+    fn paused_service_records_survive_interruptions() {
+        use crate::cleaner::{parse_paused_services, record_pause, PausedServiceRecord};
+        let rec = |name: &str, start: u32| PausedServiceRecord {
+            name: name.into(), orig_start_type: start, display_name: name.into(),
+        };
+        let mut list = Vec::new();
+        assert!(record_pause(&mut list, rec("Tailscale", 2)));
+        // Paused again while still on Manual: Automatic must stay the value to restore.
+        assert!(!record_pause(&mut list, rec("TAILSCALE", 0)));
+        assert_eq!((list.len(), list[0].orig_start_type), (1, 2));
+        assert!(record_pause(&mut list, rec("WSearch", 0)));
+        assert!(record_pause(&mut list, rec("WSearch", 2)));
+        assert_eq!((list.len(), list[1].orig_start_type), (2, 2));
+
+        // The record has to be on disk before the service changes, which needs a real service to
+        // observe, so pin the order in the source.
+        let source = include_str!("cleaner.rs");
+        let start = source.find("fn stop_single_service(").unwrap();
+        let body = &source[start..start + source[start..].find("fn restore_single_service(").unwrap()];
+        let saved = body.find("!save(paused_out)").expect("must save the record");
+        assert!(saved < body.find("ChangeServiceConfigW(").unwrap());
+        assert!(saved < body.find("ControlService(").unwrap());
+
+        // Saving again replaces the file and leaves no temporary file behind.
+        let path = std::env::temp_dir()
+            .join(format!("TaskbarStudio.PausedTest.{}.txt", unsafe { crate::win32::GetCurrentProcessId() }));
+        crate::theme::save_text_atomic("Old|2|Old\n", &path).unwrap();
+        crate::theme::save_text_atomic("New|2|New\n", &path).unwrap();
+        let saved = parse_paused_services(&std::fs::read_to_string(&path).unwrap());
+        let _ = std::fs::remove_file(&path);
+        assert_eq!((saved.len(), saved[0].name.as_str()), (1, "New"));
+        assert!(!PathBuf::from(format!("{}.tmp", path.display())).exists());
+    }
+
     #[test]
     fn cleaner_live_scan_never_includes_os_core() {
         use crate::cleaner::{is_protected_process, scan_targets};

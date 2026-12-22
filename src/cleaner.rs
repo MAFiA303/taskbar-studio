@@ -1,21 +1,23 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::mem::{size_of, zeroed};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::theme::{local_folder, save_text_atomic};
 use crate::win32::{
-    current_exe_path, from_utf16_nul, get_window_pid, is_process_alive, is_window_cloaked,
-    query_process_image_path, quote_windows_arg, utf16, ChangeServiceConfigW, CloseHandle,
-    CloseServiceHandle, ControlService, CreateToolhelp32Snapshot, EnumDependentServicesW,
-    EnumServicesStatusExW, EnumWindows, GetCurrentProcessId, GetLastError, GetProcessMemoryInfo,
-    IsIconic, IsWindowVisible, OpenProcess, OpenSCManagerW, OpenServiceW, PostMessageW,
+    current_exe_path, find_window_ex, from_utf16_nul, get_window_class_name, get_window_pid,
+    is_window_cloaked, query_process_image_path, quote_windows_arg, utf16, ChangeServiceConfigW,
+    CloseHandle, CloseServiceHandle, ControlService, CreateToolhelp32Snapshot,
+    EnumDependentServicesW, EnumServicesStatusExW, EnumWindows, GetCurrentProcessId, GetLastError,
+    GetProcessMemoryInfo, GetProcessTimes, IsWindowVisible, OpenProcess, OpenSCManagerW,
+    OpenServiceW, PostMessageW,
     Process32FirstW, Process32NextW, QueryServiceConfigW, QueryServiceStatusEx, ShellExecuteExW,
     StartServiceW, TerminateProcess, WaitForSingleObject, BOOL, DWORD,
-    ENUM_SERVICE_STATUS_PROCESSW, HWND, INVALID_HANDLE_VALUE, LPARAM, PROCESSENTRY32W,
+    ENUM_SERVICE_STATUS_PROCESSW, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, PROCESSENTRY32W,
     PROCESS_MEMORY_COUNTERS_EX, QUERY_SERVICE_CONFIGW, SC_HANDLE, SERVICE_STATUS,
     SERVICE_STATUS_PROCESS, SHELLEXECUTEINFOW,
 };
@@ -40,6 +42,7 @@ const SERVICE_DEMAND_START: DWORD = 0x0000_0003;
 const SERVICE_NO_CHANGE: DWORD = 0xFFFF_FFFF;
 const PROCESS_TERMINATE: DWORD = 0x0001;
 const PROCESS_QUERY_LIMITED_INFO: DWORD = 0x1000;
+const PROCESS_SYNCHRONIZE: DWORD = 0x0010_0000;
 const WM_CLOSE: u32 = 0x0010;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -266,9 +269,16 @@ const SUITE_RULES: &[SuiteRule] = &[
     },
 ];
 
+/// Suites whose tray process also launches the user's games.
+const GAME_LAUNCHERS: &[&str] = &["steam", "epic"];
+
+fn exe_stem(name: &str) -> String {
+    name.to_ascii_lowercase().trim_end_matches(".exe").to_string()
+}
+
 /// Hard safety denylist for OS core, security, shell, and hardware driver processes.
 pub fn is_protected_process(exe_name: &str) -> bool {
-    let lower = exe_name.trim_end_matches(".exe").to_ascii_lowercase();
+    let lower = exe_stem(exe_name);
     if lower.is_empty() { return true; }
     matches!(
         lower.as_str(),
@@ -343,7 +353,7 @@ pub fn is_protected_service(svc_name: &str, binary_path: &str) -> bool {
 }
 
 pub fn match_suite_rule(name: &str) -> Option<&'static SuiteRule> {
-    let lower = name.trim_end_matches(".exe").to_ascii_lowercase();
+    let lower = exe_stem(name);
     for rule in SUITE_RULES {
         for &tok in rule.match_tokens {
             if lower == tok || lower.contains(tok) {
@@ -360,8 +370,10 @@ fn prefs_path() -> PathBuf {
     local_folder().join("cleaner-prefs.txt")
 }
 
+const PAUSED_SERVICES_FILE: &str = "paused-services.txt";
+
 fn paused_services_path() -> PathBuf {
-    local_folder().join("paused-services.txt")
+    local_folder().join(PAUSED_SERVICES_FILE)
 }
 
 pub fn load_selection_prefs() -> HashMap<String, bool> {
@@ -427,18 +439,33 @@ pub fn serialize_paused_services(list: &[PausedServiceRecord]) -> String {
     out
 }
 
+/// Records how to restore a service and returns whether the list changed. An existing record is
+/// kept, because the service may already be on Manual from an earlier pause.
+pub fn record_pause(list: &mut Vec<PausedServiceRecord>, rec: PausedServiceRecord) -> bool {
+    let Some(old) = list.iter_mut().find(|r| r.name.eq_ignore_ascii_case(&rec.name)) else {
+        list.push(rec);
+        return true;
+    };
+    if old.orig_start_type != 0 || rec.orig_start_type == 0 { return false; }
+    old.orig_start_type = rec.orig_start_type;
+    true
+}
+
 pub fn paused_service_count() -> usize {
     load_paused_services().len()
 }
 
 // --- Live Windows Process & Service Scanner (on-demand only, 0% idle cost!) ---
 
-struct ProcInfo {
-    pid: u32,
-    parent_pid: u32,
-    exe_name: String,
-    path: String,
-    mem_bytes: usize,
+#[derive(Clone, Debug, Default)]
+pub struct ProcInfo {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub exe_name: String,
+    pub path: String,
+    pub mem_bytes: usize,
+    /// Start time in FILETIME units, or 0 when Windows denies access.
+    pub created: u64,
 }
 
 struct SvcInfo {
@@ -455,13 +482,22 @@ unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
     String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
 }
 
-fn collect_visible_window_pids() -> HashSet<u32> {
+/// Processes that have a window open. Minimized windows count: the app is still in use and
+/// may hold unsaved work.
+pub fn collect_open_window_pids() -> HashSet<u32> {
     unsafe extern "system" fn cb(hwnd: HWND, param: LPARAM) -> BOOL {
-        if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && !is_window_cloaked(hwnd) {
+        if IsWindowVisible(hwnd) != 0 && !is_window_cloaked(hwnd) {
+            let set = &mut *(param as *mut HashSet<u32>);
             let pid = get_window_pid(hwnd);
-            if pid != 0 {
-                let set = &mut *(param as *mut HashSet<u32>);
-                set.insert(pid);
+            if pid != 0 { set.insert(pid); }
+            // Store apps are drawn inside a frame owned by ApplicationFrameHost, so the app's
+            // own process has to be looked up from the window inside that frame.
+            let mut class = [0u16; 64];
+            let len = get_window_class_name(hwnd, &mut class);
+            if class[..len].iter().copied().eq("ApplicationFrameWindow".encode_utf16()) {
+                let core = find_window_ex(hwnd, null_mut(), Some("Windows.UI.Core.CoreWindow"), None);
+                let app_pid = get_window_pid(core);
+                if app_pid != 0 { set.insert(app_pid); }
             }
         }
         1
@@ -471,15 +507,23 @@ fn collect_visible_window_pids() -> HashSet<u32> {
     set
 }
 
-fn query_process_private_bytes(pid: u32) -> usize {
+fn process_created(h: HANDLE) -> u64 {
+    let (mut created, mut exited, mut kernel, mut user) = (0u64, 0u64, 0u64, 0u64);
+    let ok = unsafe { GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user) } != 0;
+    if ok { created } else { 0 }
+}
+
+/// Private bytes and start time.
+fn query_process_stats(pid: u32) -> (usize, u64) {
     let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFO, 0, pid) };
-    if h.is_null() { return 0; }
+    if h.is_null() { return (0, 0); }
+    let created = process_created(h);
     let mut pmc = PROCESS_MEMORY_COUNTERS_EX::default();
     pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as DWORD;
     let ok = unsafe { GetProcessMemoryInfo(h, &mut pmc, pmc.cb) } != 0;
     unsafe { CloseHandle(h); }
-    if !ok { return 0; }
-    if pmc.PrivateUsage > 0 { pmc.PrivateUsage } else { pmc.WorkingSetSize }
+    if !ok { return (0, created); }
+    (if pmc.PrivateUsage > 0 { pmc.PrivateUsage } else { pmc.WorkingSetSize }, created)
 }
 
 fn enumerate_processes() -> HashMap<u32, ProcInfo> {
@@ -495,8 +539,8 @@ fn enumerate_processes() -> HashMap<u32, ProcInfo> {
             if pid > 4 && pid != self_pid {
                 let exe_name = from_utf16_nul(&entry.szExeFile);
                 let path = query_process_image_path(pid).unwrap_or_default();
-                let mem_bytes = query_process_private_bytes(pid);
-                out.insert(pid, ProcInfo { pid, parent_pid: entry.th32ParentProcessID, exe_name, path, mem_bytes });
+                let (mem_bytes, created) = query_process_stats(pid);
+                out.insert(pid, ProcInfo { pid, parent_pid: entry.th32ParentProcessID, exe_name, path, mem_bytes, created });
             }
             if unsafe { Process32NextW(snap, &mut entry) } == 0 { break; }
         }
@@ -568,11 +612,69 @@ fn enumerate_running_services() -> Vec<SvcInfo> {
     out
 }
 
+fn ancestor_pids(pid: u32, procs: &HashMap<u32, ProcInfo>) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut cur = procs.get(&pid).map_or(0, |p| p.parent_pid);
+    while cur > 4 && out.len() < 8 {
+        out.push(cur);
+        let Some(parent) = procs.get(&cur) else { break; };
+        cur = parent.parent_pid;
+    }
+    out
+}
+
+/// The apps the user has open. The scan and the closing step both use this, so an app that is
+/// left off the list can't be closed as somebody else's child process.
+pub struct OpenApps {
+    pids: HashSet<u32>,
+    exes: HashSet<String>,
+}
+
+impl OpenApps {
+    pub fn find(window_pids: &HashSet<u32>, procs: &HashMap<u32, ProcInfo>) -> Self {
+        let mut pids = window_pids.clone();
+        // Matching by exe name covers multi-process apps (browser tabs, GPU workers). Generic
+        // hosts are left out because unrelated apps share them.
+        let mut exes = HashSet::new();
+        for &pid in window_pids {
+            let Some(p) = procs.get(&pid) else { continue; };
+            let stem = exe_stem(&p.exe_name);
+            if !matches!(stem.as_str(), "" | "msedgewebview2" | "svchost" | "rundll32" | "dllhost" | "conhost") {
+                exes.insert(stem);
+            }
+            // The window may belong to a helper (Steam draws its UI in steamwebhelper) or to a
+            // game. Closing the client underneath would take either one down.
+            let suite = match_suite_rule(&p.exe_name).map(|r| r.id);
+            for ancestor in ancestor_pids(pid, procs) {
+                let Some(rule) = procs.get(&ancestor).and_then(|a| match_suite_rule(&a.exe_name)) else { continue; };
+                if suite == Some(rule.id) || GAME_LAUNCHERS.contains(&rule.id) { pids.insert(ancestor); }
+            }
+        }
+        Self { pids, exes }
+    }
+
+    fn has_open_ancestor(&self, pid: u32, procs: &HashMap<u32, ProcInfo>) -> bool {
+        ancestor_pids(pid, procs).iter().any(|a| self.pids.contains(a))
+    }
+
+    fn is_off_limits(&self, p: &ProcInfo) -> bool {
+        self.pids.contains(&p.pid)
+            || self.exes.contains(&exe_stem(&p.exe_name))
+            || is_protected_process(&p.exe_name)
+    }
+
+    fn has_suite_open(&self, id: &str, procs: &HashMap<u32, ProcInfo>) -> bool {
+        self.pids.iter()
+            .filter_map(|pid| procs.get(pid))
+            .any(|p| match_suite_rule(&p.exe_name).map_or(false, |r| r.id == id))
+    }
+}
+
 pub fn scan_targets() -> Vec<AppTarget> {
     let prefs = load_selection_prefs();
     let procs = enumerate_processes();
     let services = enumerate_running_services();
-    let visible_pids = collect_visible_window_pids();
+    let open = OpenApps::find(&collect_open_window_pids(), &procs);
     let paused = load_paused_services();
     let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string()).to_ascii_lowercase();
 
@@ -594,6 +696,8 @@ pub fn scan_targets() -> Vec<AppTarget> {
             let disp = if svc.display_name.is_empty() { svc.name.clone() } else { svc.display_name.clone() };
             (id, disp, "3rd-party service".to_string(), SafetyTier::Caution)
         };
+        // Online games can depend on the launcher's service (anti-cheat, for example).
+        if GAME_LAUNCHERS.contains(&id.as_str()) && open.has_suite_open(&id, &procs) { continue; }
 
         let default_sel = safety == SafetyTier::Safe;
         let selected = prefs.get(&id).copied().unwrap_or(default_sel);
@@ -620,39 +724,14 @@ pub fn scan_targets() -> Vec<AppTarget> {
         }
     }
 
-    // Build set of exe names currently shown in a visible top-level window so multi-process
-    // foreground apps (e.g. Zen/Chrome/Edge/VS Code tabs & GPU workers) are never misclassified
-    // as background apps. Exclude generic shared hosts like msedgewebview2.
-    let mut visible_exes: HashSet<String> = HashSet::new();
-    for &vpid in &visible_pids {
-        if let Some(vp) = procs.get(&vpid) {
-            let vexe = vp.exe_name.trim_end_matches(".exe").to_ascii_lowercase();
-            if !matches!(vexe.as_str(), "" | "msedgewebview2" | "svchost" | "rundll32" | "dllhost" | "conhost") {
-                visible_exes.insert(vexe);
-            }
-        }
-    }
-
-    let has_visible_ancestor = |start_pid: u32| -> bool {
-        let mut cur = procs.get(&start_pid).map(|p| p.parent_pid).unwrap_or(0);
-        let mut depth = 0;
-        while cur > 4 && depth < 8 {
-            if visible_pids.contains(&cur) { return true; }
-            let Some(parent) = procs.get(&cur) else { break; };
-            cur = parent.parent_pid;
-            depth += 1;
-        }
-        false
-    };
-
-    // 2. Add non-service background / tray processes (never touching active visible windows or their children!)
+    // 2. Add non-service background / tray processes (never touching open apps or their children!)
     // Also attach background msedgewebview2 GPU/renderer trees to their parent suite (e.g. SearchHost,
     // Spotify, Widgets) or to "Background WebViews" if their parent app already exited (orphaned VRAM!).
     for p in procs.values() {
-        if service_pids.contains(&p.pid) || visible_pids.contains(&p.pid) || has_visible_ancestor(p.pid) {
+        if service_pids.contains(&p.pid) || open.pids.contains(&p.pid) || open.has_open_ancestor(p.pid, &procs) {
             continue;
         }
-        let exe_l = p.exe_name.trim_end_matches(".exe").to_ascii_lowercase();
+        let exe_l = exe_stem(&p.exe_name);
 
         if exe_l == "msedgewebview2" {
             // Walk up ancestor chain (bounded) to see who owns this WebView2 tree
@@ -662,15 +741,15 @@ pub fn scan_targets() -> Vec<AppTarget> {
             let mut owner_rule: Option<&'static SuiteRule> = None;
             let mut alive_non_webview_parent = false;
             while cur > 4 && depth < 8 {
-                if visible_pids.contains(&cur) {
+                if open.pids.contains(&cur) {
                     owner_visible = true;
                     break;
                 }
                 let Some(parent) = procs.get(&cur) else { break; };
-                let p_exe_l = parent.exe_name.trim_end_matches(".exe").to_ascii_lowercase();
+                let p_exe_l = exe_stem(&parent.exe_name);
                 if p_exe_l != "msedgewebview2" {
                     alive_non_webview_parent = true;
-                    if visible_exes.contains(&p_exe_l) {
+                    if open.exes.contains(&p_exe_l) {
                         owner_visible = true;
                     } else {
                         owner_rule = match_suite_rule(&parent.exe_name);
@@ -712,7 +791,7 @@ pub fn scan_targets() -> Vec<AppTarget> {
             continue;
         }
 
-        if visible_exes.contains(&exe_l) || is_protected_process(&p.exe_name) { continue; }
+        if open.is_off_limits(p) { continue; }
 
         let matched_rule = match_suite_rule(&p.exe_name);
         let path_l = p.path.to_ascii_lowercase();
@@ -818,26 +897,46 @@ pub fn expand_process_tree(roots: &[u32], pid_to_parent: &[(u32, u32)]) -> Vec<u
     out
 }
 
+/// Decides which processes to close for `roots`: each root plus its helpers. An open app or
+/// protected process stops the walk, so everything beneath it is left alone too.
+pub fn plan_closures(roots: &[u32], procs: &HashMap<u32, ProcInfo>, open: &OpenApps) -> Vec<u32> {
+    let roots: Vec<u32> = roots
+        .iter()
+        .copied()
+        .filter(|pid| procs.get(pid).map_or(false, |p| !open.is_off_limits(p)) && !open.has_open_ancestor(*pid, procs))
+        .collect();
+    // Windows reuses process IDs, so a "parent" that started after its child is a stranger.
+    let is_real_child = |p: &ProcInfo| {
+        procs.get(&p.parent_pid).map_or(false, |parent| p.created == 0 || parent.created <= p.created)
+    };
+    let links: Vec<(u32, u32)> = procs
+        .values()
+        .filter(|p| !open.is_off_limits(p) && is_real_child(p))
+        .map(|p| (p.pid, p.parent_pid))
+        .collect();
+    expand_process_tree(&roots, &links)
+}
+
+/// Opens a process for closing, unless its ID now belongs to a different program.
+fn open_for_closing(pid: u32, created: u64) -> Option<HANDLE> {
+    let access = PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFO;
+    let h = unsafe { OpenProcess(access, 0, pid) };
+    if h.is_null() { return None; }
+    if process_created(h) == created { return Some(h); }
+    unsafe { CloseHandle(h); }
+    None
+}
+
 fn close_user_pids_gracefully(pids: &[u32]) -> u32 {
     if pids.is_empty() { return 0; }
-    // Snapshot current process parent links so child WebView2/GPU trees get closed with their parent,
-    // while strictly refusing to expand into any visible foreground window or protected OS process.
     let procs = enumerate_processes();
-    let visible_pids = collect_visible_window_pids();
-    let links: Vec<(u32, u32)> = procs.values().map(|p| (p.pid, p.parent_pid)).collect();
-    let root_set: HashSet<u32> = pids.iter().copied().collect();
-    let all_pids: Vec<u32> = expand_process_tree(pids, &links)
-        .into_iter()
-        .filter(|&pid| {
-            if root_set.contains(&pid) { return true; }
-            if visible_pids.contains(&pid) { return false; }
-            if let Some(p) = procs.get(&pid) {
-                if is_protected_process(&p.exe_name) { return false; }
-            }
-            true
-        })
+    let plan = plan_closures(pids, &procs, &OpenApps::find(&collect_open_window_pids(), &procs));
+    // Holding a handle keeps Windows from reusing the process ID until we are done.
+    let targets: Vec<(u32, HANDLE)> = plan
+        .iter()
+        .filter_map(|&pid| open_for_closing(pid, procs.get(&pid)?.created).map(|h| (pid, h)))
         .collect();
-    let target_set: HashSet<u32> = all_pids.iter().copied().collect();
+    let target_set: HashSet<u32> = targets.iter().map(|&(pid, _)| pid).collect();
 
     unsafe extern "system" fn post_close_cb(hwnd: HWND, param: LPARAM) -> BOOL {
         let set = &*(param as *const HashSet<u32>);
@@ -849,37 +948,41 @@ fn close_user_pids_gracefully(pids: &[u32]) -> u32 {
     }
     unsafe { EnumWindows(post_close_cb, &target_set as *const HashSet<u32> as LPARAM); }
 
+    let has_exited = |h: HANDLE| unsafe { WaitForSingleObject(h, 0) } == 0;
     let deadline = Instant::now() + Duration::from_millis(550);
     while Instant::now() < deadline {
-        if all_pids.iter().all(|&p| !is_process_alive(p)) { break; }
+        if targets.iter().all(|&(_, h)| has_exited(h)) { break; }
         thread::sleep(Duration::from_millis(50));
     }
 
+    // Anything that has a window by now is asking the user something (a save prompt, say) or was
+    // just opened, so it no longer qualifies.
+    let open_now = OpenApps::find(&collect_open_window_pids(), &procs);
+    let still_idle: HashSet<u32> = plan_closures(&plan, &procs, &open_now).into_iter().collect();
     let mut closed = 0u32;
-    for &pid in &all_pids {
-        if !is_process_alive(pid) {
+    for &(pid, h) in &targets {
+        if has_exited(h) || (still_idle.contains(&pid) && unsafe { TerminateProcess(h, 0) } != 0) {
             closed += 1;
-            continue;
         }
-        let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
-        if !h.is_null() {
-            if unsafe { TerminateProcess(h, 0) } != 0 {
-                closed += 1;
-            }
-            unsafe { CloseHandle(h); }
-        }
+        unsafe { CloseHandle(h); }
     }
     closed
 }
 
-fn run_elevated_service_op(plan_content: &str, hwnd_owner: HWND) -> Result<(u32, u32), bool> {
+enum ServiceOpError {
+    Cancelled,
+    Failed,
+    StillRunning,
+}
+
+fn run_elevated_service_op(plan_content: &str, service_count: usize, hwnd_owner: HWND) -> Result<(u32, u32), ServiceOpError> {
     let dir = local_folder();
     let _ = fs::create_dir_all(&dir);
     let plan_path = dir.join("service-op.plan");
     let res_path = dir.join("service-op.result");
     let _ = fs::remove_file(&res_path);
     if save_text_atomic(plan_content, &plan_path).is_err() {
-        return Err(false);
+        return Err(ServiceOpError::Failed);
     }
 
     let exe = current_exe_path();
@@ -906,15 +1009,20 @@ fn run_elevated_service_op(plan_content: &str, hwnd_owner: HWND) -> Result<(u32,
     if ok == 0 {
         let err = unsafe { GetLastError() };
         let _ = fs::remove_file(&plan_path);
-        return Err(err == 1223); // ERROR_CANCELLED
+        const ERROR_CANCELLED: DWORD = 1223;
+        return Err(if err == ERROR_CANCELLED { ServiceOpError::Cancelled } else { ServiceOpError::Failed });
     }
+    let mut finished = true;
     if !sei.hProcess.is_null() {
+        // Each service can take several seconds, and so can the services that depend on it.
+        let wait_ms = 30_000 + 12_000 * service_count.min(100) as DWORD;
         unsafe {
-            WaitForSingleObject(sei.hProcess, 30_000);
+            finished = WaitForSingleObject(sei.hProcess, wait_ms) == 0;
             CloseHandle(sei.hProcess);
         }
     }
     let _ = fs::remove_file(&plan_path);
+    if !finished { return Err(ServiceOpError::StillRunning); }
     let mut ok_count = 0u32;
     let mut fail_count = 0u32;
     if let Ok(res) = fs::read_to_string(&res_path) {
@@ -927,7 +1035,26 @@ fn run_elevated_service_op(plan_content: &str, hwnd_owner: HWND) -> Result<(u32,
     Ok((ok_count, fail_count))
 }
 
+/// Applies the rows the user ticked to a fresh scan. Rows they never saw stay unticked, even
+/// ones that would be selected by default.
+pub fn apply_shown_selection(shown: &[AppTarget], mut fresh: Vec<AppTarget>) -> Vec<AppTarget> {
+    let ticked: HashSet<&str> = shown
+        .iter()
+        .filter(|t| t.selected && t.is_running())
+        .map(|t| t.id.as_str())
+        .collect();
+    for t in &mut fresh { t.selected = ticked.contains(t.id.as_str()); }
+    fresh
+}
+
+/// Pauses the rows ticked in Settings. That list can be hours old, so it only says what to
+/// pause; which processes to close comes from a new scan.
+pub fn pause_shown(shown: &[AppTarget], hwnd_owner: HWND) -> CleanResult {
+    pause_selected(&apply_shown_selection(shown, scan_targets()), hwnd_owner)
+}
+
 pub fn pause_selected(targets: &[AppTarget], hwnd_owner: HWND) -> CleanResult {
+    let mut still_working = false;
     let mut pids = Vec::new();
     let mut services = Vec::new();
     let mut est_mb = 0u32;
@@ -956,19 +1083,22 @@ pub fn pause_selected(targets: &[AppTarget], hwnd_owner: HWND) -> CleanResult {
             plan.push_str(s);
             plan.push('\n');
         }
-        match run_elevated_service_op(&plan, hwnd_owner) {
+        match run_elevated_service_op(&plan, services.len(), hwnd_owner) {
             Ok((stopped, failed)) => {
                 out.stopped_services = stopped;
                 out.failed_services = failed;
             }
-            Err(cancelled) => {
-                out.uac_cancelled = cancelled;
+            Err(ServiceOpError::StillRunning) => still_working = true,
+            Err(e) => {
+                out.uac_cancelled = matches!(e, ServiceOpError::Cancelled);
                 out.failed_services = services.len() as u32;
             }
         }
     }
 
-    out.message = if out.uac_cancelled {
+    out.message = if still_working {
+        "Windows is still stopping some services. Click Refresh in a minute.".into()
+    } else if out.uac_cancelled {
         if out.closed_procs > 0 {
             format!("Closed {} app(s); admin prompt cancelled for services.", out.closed_procs)
         } else {
@@ -1000,7 +1130,7 @@ pub fn restore_paused(hwnd_owner: HWND) -> CleanResult {
     for r in &paused {
         plan.push_str(&format!("{}|{}|{}\n", r.name, r.orig_start_type, r.display_name));
     }
-    match run_elevated_service_op(&plan, hwnd_owner) {
+    match run_elevated_service_op(&plan, paused.len(), hwnd_owner) {
         Ok((started, failed)) => {
             out.started_services = started;
             out.failed_services = failed;
@@ -1010,13 +1140,13 @@ pub fn restore_paused(hwnd_owner: HWND) -> CleanResult {
                 format!("Restored {} service(s) ({} could not start).", started, failed)
             };
         }
-        Err(cancelled) => {
-            out.uac_cancelled = cancelled;
-            out.message = if cancelled {
-                "Admin prompt cancelled — paused services were not restored.".into()
-            } else {
-                "Could not launch elevated service helper.".into()
-            };
+        Err(e) => {
+            out.uac_cancelled = matches!(e, ServiceOpError::Cancelled);
+            out.message = match e {
+                ServiceOpError::Cancelled => "Admin prompt cancelled — paused services were not restored.",
+                ServiceOpError::StillRunning => "Windows is still starting some services. Click Refresh in a minute.",
+                ServiceOpError::Failed => "Could not launch elevated service helper.",
+            }.into();
         }
     }
     out
@@ -1038,7 +1168,12 @@ pub const fn service_restore_access_masks() -> (DWORD, DWORD) {
     (base | SERVICE_CHANGE_CONFIG, base)
 }
 
-fn stop_single_service(scm: SC_HANDLE, svc_name: &str, paused_out: &mut Vec<PausedServiceRecord>) -> bool {
+fn stop_single_service(
+    scm: SC_HANDLE,
+    svc_name: &str,
+    paused_out: &mut Vec<PausedServiceRecord>,
+    save: &dyn Fn(&[PausedServiceRecord]) -> bool,
+) -> bool {
     let w = utf16(svc_name);
     let (full_mask, fallback_mask) = service_stop_access_masks();
     let mut can_change_config = true;
@@ -1086,16 +1221,31 @@ fn stop_single_service(scm: SC_HANDLE, svc_name: &str, paused_out: &mut Vec<Paus
                 if !dname.is_empty() {
                     let dbin = query_service_binary_path(scm, &dname);
                     if !is_protected_service(&dname, &dbin) {
-                        stop_single_service(scm, &dname, paused_out);
+                        stop_single_service(scm, &dname, paused_out, save);
                     }
                 }
             }
         }
     }
 
-    // 3. Switch Auto-start -> Demand/Manual temporarily when permitted so SCM won't auto-respawn it
+    // 3. Save how to restore this service before changing it, so an interruption at any later
+    // point still leaves it restorable. Without a saved record, don't touch the service.
+    let switch_to_manual = can_change_config && orig_start == SERVICE_AUTO_START;
+    let before = paused_out.clone();
+    let recorded = record_pause(paused_out, PausedServiceRecord {
+        name: svc_name.to_string(),
+        orig_start_type: if switch_to_manual { orig_start } else { 0 },
+        display_name: disp_name,
+    });
+    if recorded && !save(paused_out) {
+        *paused_out = before;
+        unsafe { CloseServiceHandle(h); }
+        return false;
+    }
+
+    // 4. Switch Auto-start -> Demand/Manual temporarily when permitted so SCM won't auto-respawn it
     let mut changed_config = false;
-    if can_change_config && orig_start == SERVICE_AUTO_START {
+    if switch_to_manual {
         changed_config = unsafe {
             ChangeServiceConfigW(
                 h, SERVICE_NO_CHANGE, SERVICE_DEMAND_START, SERVICE_NO_CHANGE,
@@ -1104,7 +1254,7 @@ fn stop_single_service(scm: SC_HANDLE, svc_name: &str, paused_out: &mut Vec<Paus
         } != 0;
     }
 
-    // 4. Send SERVICE_CONTROL_STOP and wait up to 6s for SERVICE_STOPPED
+    // 5. Send SERVICE_CONTROL_STOP and wait up to 6s for SERVICE_STOPPED
     let mut st = SERVICE_STATUS::default();
     let _ = unsafe { ControlService(h, SERVICE_CONTROL_STOP, &mut st) };
     let mut stopped = st.dwCurrentState == SERVICE_STOPPED;
@@ -1123,21 +1273,17 @@ fn stop_single_service(scm: SC_HANDLE, svc_name: &str, paused_out: &mut Vec<Paus
         }
     }
 
-    if stopped {
-        if !paused_out.iter().any(|r| r.name.eq_ignore_ascii_case(svc_name)) {
-            paused_out.push(PausedServiceRecord {
-                name: svc_name.to_string(),
-                orig_start_type: if changed_config { orig_start } else { 0 },
-                display_name: disp_name,
-            });
-        }
-    } else if changed_config {
-        // Roll back config change if stop failed
-        unsafe {
+    if !stopped {
+        // Roll back. If Windows refuses, keep the record so Restore can still fix the start type.
+        let rolled_back = !changed_config || unsafe {
             ChangeServiceConfigW(
                 h, SERVICE_NO_CHANGE, orig_start, SERVICE_NO_CHANGE,
                 null(), null(), null_mut(), null(), null(), null(), null(),
-            );
+            )
+        } != 0;
+        if rolled_back && recorded {
+            *paused_out = before;
+            save(paused_out);
         }
     }
 
@@ -1195,6 +1341,9 @@ pub fn run_service_op_cli(args: &[String]) -> i32 {
     let Ok(plan) = fs::read_to_string(plan_path) else { return 2; };
     let mut lines = plan.lines();
     let Some(mode) = lines.next() else { return 2; };
+    // The admin who approves the prompt may be a different Windows account with its own local
+    // folder. The plan file sits in the folder of the user who asked, so keep the records there.
+    let paused_path = Path::new(plan_path).with_file_name(PAUSED_SERVICES_FILE);
 
     let scm = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) };
     if scm.is_null() {
@@ -1206,20 +1355,29 @@ pub fn run_service_op_cli(args: &[String]) -> i32 {
     let mut fail_count = 0u32;
 
     if mode == "stop" {
-        let mut paused = load_paused_services();
+        let mut paused = match fs::read_to_string(&paused_path) {
+            Ok(txt) => parse_paused_services(&txt),
+            Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+            // Carrying on would overwrite records we couldn't read.
+            Err(_) => {
+                unsafe { CloseServiceHandle(scm); }
+                let _ = fs::write(res_path, "ok=0 fail=1\n");
+                return 5;
+            }
+        };
+        let save = |list: &[PausedServiceRecord]| save_text_atomic(&serialize_paused_services(list), &paused_path).is_ok();
         for svc_name in lines.map(str::trim).filter(|s| !s.is_empty()) {
             let bin = query_service_binary_path(scm, svc_name);
             if is_protected_service(svc_name, &bin) {
                 fail_count += 1;
                 continue;
             }
-            if stop_single_service(scm, svc_name, &mut paused) {
+            if stop_single_service(scm, svc_name, &mut paused, &save) {
                 ok_count += 1;
             } else {
                 fail_count += 1;
             }
         }
-        let _ = save_text_atomic(&serialize_paused_services(&paused), &paused_services_path());
     } else if mode == "restore" {
         let mut remaining = Vec::new();
         for line in lines.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1234,9 +1392,9 @@ pub fn run_service_op_cli(args: &[String]) -> i32 {
             }
         }
         if remaining.is_empty() {
-            let _ = fs::remove_file(paused_services_path());
+            let _ = fs::remove_file(&paused_path);
         } else {
-            let _ = save_text_atomic(&serialize_paused_services(&remaining), &paused_services_path());
+            let _ = save_text_atomic(&serialize_paused_services(&remaining), &paused_path);
         }
     }
 

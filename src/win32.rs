@@ -436,6 +436,8 @@ extern "system" {
     pub fn OpenProcess(access: DWORD, inherit: BOOL, pid: DWORD) -> HANDLE;
     pub fn TerminateProcess(proc: HANDLE, code: UINT) -> BOOL;
     pub fn GetExitCodeProcess(proc: HANDLE, code: *mut DWORD) -> BOOL;
+    // Each FILETIME out-parameter is 8 little-endian bytes, so a u64 receives it directly.
+    pub fn GetProcessTimes(proc: HANDLE, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> BOOL;
     pub fn QueryFullProcessImageNameW(proc: HANDLE, flags: DWORD, buf: *mut u16, size: *mut DWORD) -> BOOL;
     pub fn WaitForSingleObject(handle: HANDLE, ms: DWORD) -> DWORD;
     pub fn CreateMutexW(sa: *const SECURITY_ATTRIBUTES, initial: BOOL, name: *const u16) -> HANDLE;
