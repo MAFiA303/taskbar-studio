@@ -222,6 +222,90 @@ pub const STARTF_USESHOWWINDOW: DWORD = 0x0000_0001;
 pub const STARTF_FORCEOFFFEEDBACK: DWORD = 0x0000_0080;
 pub const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
 
+pub type SC_HANDLE = *mut c_void;
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct PROCESS_MEMORY_COUNTERS_EX {
+    pub cb: DWORD,
+    pub PageFaultCount: DWORD,
+    pub PeakWorkingSetSize: usize,
+    pub WorkingSetSize: usize,
+    pub QuotaPeakPagedPoolUsage: usize,
+    pub QuotaPagedPoolUsage: usize,
+    pub QuotaPeakNonPagedPoolUsage: usize,
+    pub QuotaNonPagedPoolUsage: usize,
+    pub PagefileUsage: usize,
+    pub PeakPagefileUsage: usize,
+    pub PrivateUsage: usize,
+}
+
+#[repr(C)]
+pub struct SHELLEXECUTEINFOW {
+    pub cbSize: DWORD,
+    pub fMask: DWORD,
+    pub hwnd: HWND,
+    pub lpVerb: *const u16,
+    pub lpFile: *const u16,
+    pub lpParameters: *const u16,
+    pub lpDirectory: *const u16,
+    pub nShow: i32,
+    pub hInstApp: HINSTANCE,
+    pub lpIDList: *mut c_void,
+    pub lpClass: *const u16,
+    pub hkeyClass: HKEY,
+    pub dwHotKey: DWORD,
+    pub hIconOrMonitor: HANDLE,
+    pub hProcess: HANDLE,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct SERVICE_STATUS {
+    pub dwServiceType: DWORD,
+    pub dwCurrentState: DWORD,
+    pub dwControlsAccepted: DWORD,
+    pub dwWin32ExitCode: DWORD,
+    pub dwServiceSpecificExitCode: DWORD,
+    pub dwCheckPoint: DWORD,
+    pub dwWaitHint: DWORD,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct SERVICE_STATUS_PROCESS {
+    pub dwServiceType: DWORD,
+    pub dwCurrentState: DWORD,
+    pub dwControlsAccepted: DWORD,
+    pub dwWin32ExitCode: DWORD,
+    pub dwServiceSpecificExitCode: DWORD,
+    pub dwCheckPoint: DWORD,
+    pub dwWaitHint: DWORD,
+    pub dwProcessId: DWORD,
+    pub dwServiceFlags: DWORD,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ENUM_SERVICE_STATUS_PROCESSW {
+    pub lpServiceName: *mut u16,
+    pub lpDisplayName: *mut u16,
+    pub ServiceStatusProcess: SERVICE_STATUS_PROCESS,
+}
+
+#[repr(C)]
+pub struct QUERY_SERVICE_CONFIGW {
+    pub dwServiceType: DWORD,
+    pub dwStartType: DWORD,
+    pub dwErrorControl: DWORD,
+    pub lpBinaryPathName: *mut u16,
+    pub lpLoadOrderGroup: *mut u16,
+    pub dwTagId: DWORD,
+    pub lpDependencies: *mut u16,
+    pub lpServiceStartName: *mut u16,
+    pub lpDisplayName: *mut u16,
+}
+
 #[repr(C)]
 pub struct PROCESSENTRY32W {
     pub dwSize: DWORD,
@@ -376,6 +460,7 @@ extern "system" {
 #[link(name = "psapi")]
 extern "system" {
     pub fn EmptyWorkingSet(proc: HANDLE) -> BOOL;
+    pub fn GetProcessMemoryInfo(proc: HANDLE, counters: *mut PROCESS_MEMORY_COUNTERS_EX, cb: DWORD) -> BOOL;
 }
 
 #[link(name = "user32")]
@@ -495,7 +580,9 @@ extern "system" {
 #[link(name = "shell32")]
 extern "system" {
     pub fn SHAppBarMessage(msg: DWORD, data: *mut APPBARDATA) -> usize;
+    pub fn SHQueryUserNotificationState(state: *mut DWORD) -> HRESULT;
     pub fn Shell_NotifyIconW(msg: DWORD, data: *mut NOTIFYICONDATAW) -> BOOL;
+    pub fn ShellExecuteExW(info: *mut SHELLEXECUTEINFOW) -> BOOL;
 }
 
 #[link(name = "advapi32")]
@@ -507,6 +594,26 @@ extern "system" {
     pub fn RegSetValueExW(key: HKEY, name: *const u16, res: DWORD, kind: DWORD, data: *const u8, len: DWORD) -> i32;
     pub fn RegDeleteValueW(key: HKEY, name: *const u16) -> i32;
     pub fn RegCloseKey(key: HKEY) -> i32;
+    pub fn OpenSCManagerW(machine: *const u16, db: *const u16, access: DWORD) -> SC_HANDLE;
+    pub fn CloseServiceHandle(h: SC_HANDLE) -> BOOL;
+    pub fn EnumServicesStatusExW(
+        scm: SC_HANDLE, info_level: DWORD, svc_type: DWORD, svc_state: DWORD,
+        buf: *mut u8, buf_size: DWORD, needed: *mut DWORD, returned: *mut DWORD,
+        resume: *mut DWORD, group: *const u16,
+    ) -> BOOL;
+    pub fn OpenServiceW(scm: SC_HANDLE, name: *const u16, access: DWORD) -> SC_HANDLE;
+    pub fn QueryServiceConfigW(svc: SC_HANDLE, cfg: *mut u8, size: DWORD, needed: *mut DWORD) -> BOOL;
+    pub fn QueryServiceStatusEx(svc: SC_HANDLE, info_level: DWORD, buf: *mut u8, size: DWORD, needed: *mut DWORD) -> BOOL;
+    pub fn ControlService(svc: SC_HANDLE, control: DWORD, status: *mut SERVICE_STATUS) -> BOOL;
+    pub fn StartServiceW(svc: SC_HANDLE, argc: DWORD, argv: *const *const u16) -> BOOL;
+    pub fn ChangeServiceConfigW(
+        svc: SC_HANDLE, svc_type: DWORD, start_type: DWORD, err_ctrl: DWORD,
+        bin_path: *const u16, load_group: *const u16, tag_id: *mut DWORD,
+        deps: *const u16, start_name: *const u16, pass: *const u16, display_name: *const u16,
+    ) -> BOOL;
+    pub fn EnumDependentServicesW(
+        svc: SC_HANDLE, state: DWORD, buf: *mut u8, size: DWORD, needed: *mut DWORD, returned: *mut DWORD,
+    ) -> BOOL;
     pub fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
         sddl: *const u16, rev: DWORD, sd: *mut *mut c_void, size: *mut DWORD) -> BOOL;
     pub fn SetNamedSecurityInfoW(
@@ -760,6 +867,57 @@ pub fn try_get_pointer() -> Option<ScreenPoint> {
     } else {
         None
     }
+}
+
+pub fn is_d3d_fullscreen_active() -> bool {
+    const QUNS_RUNNING_D3D_FULL_SCREEN: DWORD = 3;
+    let mut state: DWORD = 0;
+    unsafe { SHQueryUserNotificationState(&mut state) == 0 && state == QUNS_RUNNING_D3D_FULL_SCREEN }
+}
+
+pub fn is_window_covering_monitor(window_rect: RECT, monitor_rect: RECT, is_zoomed: bool) -> bool {
+    if is_zoomed { return false; }
+    let mw = monitor_rect.right - monitor_rect.left;
+    let mh = monitor_rect.bottom - monitor_rect.top;
+    if mw <= 0 || mh <= 0 { return false; }
+    window_rect.left <= monitor_rect.left
+        && window_rect.top <= monitor_rect.top
+        && window_rect.right >= monitor_rect.right
+        && window_rect.bottom >= monitor_rect.bottom
+}
+
+pub fn is_fullscreen_app_on_monitor(hwnd: HWND, mon: HMONITOR) -> bool {
+    if is_d3d_fullscreen_active() { return true; }
+    if hwnd.is_null() || mon.is_null() { return false; }
+    if unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 } { return false; }
+    if monitor_handle_for_window(hwnd) != mon { return false; }
+    let mut cls = [0u16; 64];
+    let n = get_window_class_name(hwnd, &mut cls);
+    if n > 0 {
+        let s = String::from_utf16_lossy(&cls[..n]);
+        if matches!(s.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+            return false;
+        }
+    }
+    let mut wr = RECT::default();
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as DWORD,
+        rcMonitor: RECT::default(),
+        rcWork: RECT::default(),
+        dwFlags: 0,
+    };
+    if unsafe { GetWindowRect(hwnd, &mut wr) == 0 || GetMonitorInfoW(mon, &mut mi) == 0 } {
+        return false;
+    }
+    is_window_covering_monitor(wr, mi.rcMonitor, unsafe { IsZoomed(hwnd) != 0 })
+}
+
+pub fn is_any_fullscreen_game_active() -> bool {
+    if is_d3d_fullscreen_active() { return true; }
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.is_null() { return false; }
+    let mon = monitor_handle_for_window(fg);
+    is_fullscreen_app_on_monitor(fg, mon)
 }
 
 pub fn get_window_class_name(hwnd: HWND, buf: &mut [u16]) -> usize {

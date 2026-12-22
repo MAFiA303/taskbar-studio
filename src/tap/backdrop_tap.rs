@@ -299,6 +299,10 @@ extern "system" {
     fn CreateEventW(sa: *mut c_void, manual: i32, initial: i32, name: *const u16) -> *mut c_void;
     fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> *mut c_void;
     fn SetEvent(h: *mut c_void) -> i32;
+    fn ResetEvent(h: *mut c_void) -> i32;
+    fn CreateMutexW(sa: *mut c_void, initial_owner: i32, name: *const u16) -> *mut c_void;
+    fn ReleaseMutex(h: *mut c_void) -> i32;
+    fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
     fn WaitForMultipleObjects(count: u32, handles: *const *mut c_void, wait_all: i32, ms: u32) -> u32;
     fn AcquireSRWLockExclusive(lock: *mut SRWLOCK);
     fn ReleaseSRWLockExclusive(lock: *mut SRWLOCK);
@@ -319,6 +323,7 @@ const FILE_MAP_ALL_ACCESS: u32 = 0x000F001F;
 const SYNCHRONIZE: u32 = 0x00100000;
 const EVENT_MODIFY_STATE: u32 = 0x0002;
 const WAIT_OBJECT_0: u32 = 0;
+const WAIT_ABANDONED: u32 = 0x00000080;
 const WAIT_TIMEOUT: u32 = 0x00000102;
 const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x00000004;
 const PAGE_READWRITE: u32 = 0x04;
@@ -1166,18 +1171,73 @@ static BRUSH_SENTINEL: AtomicUsize = AtomicUsize::new(0);
 static BRUSH_DIRECT_BG: AtomicUsize = AtomicUsize::new(0);
 static mut BRUSH_LOCK: SRWLOCK = SRWLOCK { ptr: null_mut() };
 
+// State: 0 = free, 1 = being written/cleared, 2 = live ready entry.
+// Timestamps allow reclaiming orphaned handles if an unhooked module ends a paint.
+const PAINT_SLOT_STALE_MS: u32 = 5000;
+
 struct PaintSlot {
+    state: AtomicU32,
     hbp: AtomicUsize,
     hdc: AtomicUsize,
     rows: AtomicU32,
     width: AtomicU32,
+    tick: AtomicU32,
 }
 
 const MAX_PAINT_SLOTS: usize = 32;
 static PAINT_SLOTS: [PaintSlot; MAX_PAINT_SLOTS] = [const { PaintSlot {
+    state: AtomicU32::new(0),
     hbp: AtomicUsize::new(0), hdc: AtomicUsize::new(0),
     rows: AtomicU32::new(0), width: AtomicU32::new(0),
+    tick: AtomicU32::new(0),
 } }; MAX_PAINT_SLOTS];
+
+unsafe fn paint_slot_register(hbp: usize, hdc: usize, width: u32, rows: u32, now_ms: u32) -> bool {
+    if hbp == 0 || hdc == 0 { return false; }
+    for pass in 0..2 {
+        for slot in PAINT_SLOTS.iter() {
+            let claimed = if pass == 0 {
+                slot.state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+            } else {
+                slot.state.load(Ordering::Acquire) == 2
+                    && now_ms.wrapping_sub(slot.tick.load(Ordering::Relaxed)) >= PAINT_SLOT_STALE_MS
+                    && slot.state.compare_exchange(2, 1, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+            };
+            if claimed {
+                slot.hbp.store(hbp, Ordering::Relaxed);
+                slot.hdc.store(hdc, Ordering::Relaxed);
+                slot.rows.store(rows, Ordering::Relaxed);
+                slot.width.store(width, Ordering::Relaxed);
+                slot.tick.store(now_ms, Ordering::Relaxed);
+                slot.state.store(2, Ordering::Release);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+unsafe fn paint_slot_take(hbp: usize) -> Option<(usize, u32)> {
+    if hbp == 0 { return None; }
+    for slot in PAINT_SLOTS.iter() {
+        if slot.state.load(Ordering::Acquire) == 2 && slot.hbp.load(Ordering::Relaxed) == hbp {
+            if slot.state.compare_exchange(2, 1, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                if slot.hbp.load(Ordering::Relaxed) == hbp {
+                    let rows = slot.rows.load(Ordering::Relaxed);
+                    let width = slot.width.load(Ordering::Relaxed) as usize;
+                    slot.hdc.store(0, Ordering::Relaxed);
+                    slot.hbp.store(0, Ordering::Relaxed);
+                    slot.rows.store(0, Ordering::Relaxed);
+                    slot.width.store(0, Ordering::Relaxed);
+                    slot.state.store(0, Ordering::Release);
+                    return Some((width, rows));
+                }
+                slot.state.store(2, Ordering::Release);
+            }
+        }
+    }
+    None
+}
 
 struct HookGuard;
 impl HookGuard {
@@ -1217,7 +1277,9 @@ unsafe fn is_tracked_paint_dc(hdc: *mut c_void) -> bool {
     let key = hdc as usize;
     if key == 0 { return false; }
     for i in 0..MAX_PAINT_SLOTS {
-        if PAINT_SLOTS[i].hdc.load(Ordering::Relaxed) == key {
+        if PAINT_SLOTS[i].state.load(Ordering::Acquire) == 2
+            && PAINT_SLOTS[i].hdc.load(Ordering::Relaxed) == key
+        {
             return true;
         }
     }
@@ -1329,17 +1391,11 @@ unsafe extern "system" fn hook_begin_buffered_paint(
         if get_bits(hbp, &mut bits, &mut stride) >= 0 && !bits.is_null()
             && valid_paint(width as usize, height as usize, stride)
         {
-            for slot in PAINT_SLOTS.iter() {
-                if slot.hbp.compare_exchange(0, hbp as usize, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-                    slot.rows.store(height as u32, Ordering::Release);
-                    slot.width.store(width as u32, Ordering::Release);
-                    slot.hdc.store(*phdc as usize, Ordering::Release);
-                    let marker = if EXPLORER_LIGHT.load(Ordering::Acquire) != 0 { MARKER_LIGHT } else { MARKER_DARK };
-                    for y in 0..height as usize {
-                        let row = core::slice::from_raw_parts_mut(bits.add(y * stride as usize), width as usize);
-                        row.fill(marker);
-                    }
-                    break;
+            if paint_slot_register(hbp as usize, *phdc as usize, width as u32, height as u32, GetTickCount64() as u32) {
+                let marker = if EXPLORER_LIGHT.load(Ordering::Acquire) != 0 { MARKER_LIGHT } else { MARKER_DARK };
+                for y in 0..height as usize {
+                    let row = core::slice::from_raw_parts_mut(bits.add(y * stride as usize), width as usize);
+                    row.fill(marker);
                 }
             }
         }
@@ -1353,21 +1409,7 @@ unsafe extern "system" fn hook_end_buffered_paint(hbp: *mut c_void, update_targe
     if real_p == 0 { return E_FAIL; }
     let real_fn: EndBufferedPaintFn = core::mem::transmute(real_p);
 
-    let key = hbp as usize;
-    let mut matched_rows = 0u32;
-    let mut width = 0usize;
-    if key != 0 {
-        for slot in PAINT_SLOTS.iter() {
-            if slot.hbp.load(Ordering::Acquire) == key {
-                matched_rows = slot.rows.load(Ordering::Acquire);
-                width = slot.width.load(Ordering::Acquire) as usize;
-                slot.hdc.store(0, Ordering::Release);
-                slot.rows.store(0, Ordering::Release);
-                slot.hbp.store(0, Ordering::Release);
-                break;
-            }
-        }
-    }
+    let (width, matched_rows) = paint_slot_take(hbp as usize).unwrap_or((0, 0));
 
     if matched_rows > 0 && update_target != 0 {
         let get_bits: GetBufferedPaintBitsFn = core::mem::transmute(FN_GET_BUFFERED_BITS.load(Ordering::Acquire));
@@ -1474,6 +1516,7 @@ unsafe extern "system" fn hook_ext_text_out_w(
 struct SavedIatSlot {
     active: bool,
     slot_addr: *mut usize,
+    hook_fn: usize,
     restore_fn: usize,
 }
 
@@ -1709,12 +1752,13 @@ impl ExplorerThemeManager {
         }
         let mut old_prot = 0u32;
         if VirtualProtect(slot as *mut c_void, size_of::<usize>(), PAGE_READWRITE, &mut old_prot) != 0 {
-            *slot = hook_fn;
+            let atomic_slot = &*(slot as *const AtomicUsize);
+            atomic_slot.store(hook_fn, Ordering::Release);
             let mut dummy = 0u32;
             let _ = VirtualProtect(slot as *mut c_void, size_of::<usize>(), old_prot, &mut dummy);
             for s in self.saved_slots.iter_mut() {
                 if !s.active {
-                    *s = SavedIatSlot { active: true, slot_addr: slot, restore_fn };
+                    *s = SavedIatSlot { active: true, slot_addr: slot, hook_fn, restore_fn };
                     break;
                 }
             }
@@ -1824,7 +1868,9 @@ impl ExplorerThemeManager {
             if s.active && !s.slot_addr.is_null() && s.restore_fn != 0 {
                 let mut old_prot = 0u32;
                 if VirtualProtect(s.slot_addr as *mut c_void, size_of::<usize>(), PAGE_READWRITE, &mut old_prot) != 0 {
-                    *s.slot_addr = s.restore_fn;
+                    let atomic_slot = &*(s.slot_addr as *const AtomicUsize);
+                    // Only restore if this DLL's hook is still installed (never clobber another module).
+                    let _ = atomic_slot.compare_exchange(s.hook_fn, s.restore_fn, Ordering::AcqRel, Ordering::Acquire);
                     let mut dummy = 0u32;
                     let _ = VirtualProtect(s.slot_addr as *mut c_void, size_of::<usize>(), old_prot, &mut dummy);
                 }
@@ -1905,11 +1951,13 @@ impl ExplorerThemeManager {
         }
 
         let style = ExplorerStyle::from_settings(settings);
-        // Leave the taskbar-only process's normal GDI path alone.
+        // Leave the taskbar/desktop GDI path untouched whenever no Explorer folder is open.
         if count != 0 {
             if !self.update_brushes(style) { return 0; }
             self.ensure_hooks();
             EXPLORER_HOOK_ACTIVE.store(1, Ordering::Release);
+        } else {
+            EXPLORER_HOOK_ACTIVE.store(0, Ordering::Release);
         }
 
         let activated = if shell_wake {
@@ -2082,9 +2130,12 @@ impl ExplorerThemeManager {
             self.redraw_cabinet(c.hwnd, true);
         }
         if final_unload {
-            for _ in 0..40 {
+            for _ in 0..80 {
                 if IN_HOOK_CALLS.load(Ordering::Acquire) == 0 { break; }
                 Sleep(5);
+            }
+            if IN_HOOK_CALLS.load(Ordering::Acquire) == 0 {
+                Sleep(25);
             }
         }
         if self.brushes_ready {
@@ -2369,6 +2420,37 @@ impl TargetSnapshot {
 // ============================================================================
 
 static ACTIVE_GENERATION: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_CALLBACKS: AtomicU32 = AtomicU32::new(0);
+
+// Formats a process-scoped Win32 kernel object name (e.g. "Local\\TS.TapMtx.1234\0") without std.
+fn format_pid_object_name(prefix: &[u8], pid: u32, buf: &mut [u16; 64]) -> *const u16 {
+    let mut n = 0usize;
+    for &b in prefix {
+        if n + 1 >= buf.len() { break; }
+        buf[n] = b as u16;
+        n += 1;
+    }
+    let mut digits = [0u8; 10];
+    let mut d = 0usize;
+    let mut v = pid;
+    if v == 0 {
+        digits[0] = b'0';
+        d = 1;
+    } else {
+        while v > 0 && d < digits.len() {
+            digits[d] = b'0' + (v % 10) as u8;
+            v /= 10;
+            d += 1;
+        }
+    }
+    while d > 0 && n + 1 < buf.len() {
+        d -= 1;
+        buf[n] = digits[d] as u16;
+        n += 1;
+    }
+    buf[n] = 0;
+    buf.as_ptr()
+}
 
 struct TapEngine {
     ref_count: AtomicU32,
@@ -2391,6 +2473,8 @@ struct TapEngine {
     stop_event: *mut c_void,
     worker_thread: *mut c_void,
     start_layout_dirty: AtomicU32,
+    pending_apply: AtomicU32,
+    standby: AtomicU32,
     shutting_down: AtomicU32,
 }
 
@@ -2419,6 +2503,8 @@ impl TapEngine {
         (*engine).explorer_mgr = exp_mgr;
         (*engine).api = load_winrt_api();
         (*engine).start_layout_dirty = AtomicU32::new(0);
+        (*engine).pending_apply = AtomicU32::new(0);
+        (*engine).standby = AtomicU32::new(0);
 
         if !site.is_null() {
             com_add_ref(site);
@@ -2464,52 +2550,78 @@ impl TapEngine {
         prev - 1
     }
 
-    unsafe fn write_host_pid_and_state(&self, pid: u32, state: u32) {
-        if self.shared_view.is_null() { return; }
-        let s = &*self.shared_view;
-        match self.host_kind {
-            HOST_EXPLORER => {
-                s.tap_explorer_pid.store(pid, Ordering::Release);
-                s.tap_state.store(state, Ordering::Release);
+    unsafe fn write_host_pid_and_state(&mut self, pid: u32, state: u32) {
+        AcquireSRWLockShared(&mut self.lock);
+        if !self.shared_view.is_null() {
+            let s = &*self.shared_view;
+            match self.host_kind {
+                HOST_EXPLORER => {
+                    s.tap_explorer_pid.store(pid, Ordering::Release);
+                    s.tap_state.store(state, Ordering::Release);
+                }
+                HOST_FOLDERS => {
+                    s.folder_pid.store(pid, Ordering::Release);
+                    s.folder_state.store(state, Ordering::Release);
+                }
+                HOST_START_MENU => {
+                    s.start_tap_pid.store(pid, Ordering::Release);
+                    s.start_tap_state.store(state, Ordering::Release);
+                }
+                HOST_SYSTEM_SETTINGS => {
+                    s.settings_tap_pid.store(pid, Ordering::Release);
+                    s.settings_tap_state.store(state, Ordering::Release);
+                }
+                _ => {}
             }
-            HOST_FOLDERS => {
-                s.folder_pid.store(pid, Ordering::Release);
-                s.folder_state.store(state, Ordering::Release);
-            }
-            HOST_START_MENU => {
-                s.start_tap_pid.store(pid, Ordering::Release);
-                s.start_tap_state.store(state, Ordering::Release);
-            }
-            HOST_SYSTEM_SETTINGS => {
-                s.settings_tap_pid.store(pid, Ordering::Release);
-                s.settings_tap_state.store(state, Ordering::Release);
-            }
-            _ => {}
         }
+        ReleaseSRWLockShared(&mut self.lock);
     }
 
-    unsafe fn write_host_state(&self, state: u32) {
-        if self.shared_view.is_null() { return; }
-        let s = &*self.shared_view;
-        match self.host_kind {
-            HOST_EXPLORER => s.tap_state.store(state, Ordering::Release),
-            HOST_FOLDERS => s.folder_state.store(state, Ordering::Release),
-            HOST_START_MENU => s.start_tap_state.store(state, Ordering::Release),
-            HOST_SYSTEM_SETTINGS => s.settings_tap_state.store(state, Ordering::Release),
-            _ => {}
+    unsafe fn write_host_state(&mut self, state: u32) {
+        AcquireSRWLockShared(&mut self.lock);
+        if !self.shared_view.is_null() {
+            let s = &*self.shared_view;
+            match self.host_kind {
+                HOST_EXPLORER => s.tap_state.store(state, Ordering::Release),
+                HOST_FOLDERS => s.folder_state.store(state, Ordering::Release),
+                HOST_START_MENU => s.start_tap_state.store(state, Ordering::Release),
+                HOST_SYSTEM_SETTINGS => s.settings_tap_state.store(state, Ordering::Release),
+                _ => {}
+            }
         }
+        ReleaseSRWLockShared(&mut self.lock);
     }
 
-    unsafe fn read_host_state(&self) -> u32 {
-        if self.shared_view.is_null() { return TAP_STATE_NONE; }
-        let s = &*self.shared_view;
-        match self.host_kind {
-            HOST_EXPLORER => s.tap_state.load(Ordering::Acquire),
-            HOST_FOLDERS => s.folder_state.load(Ordering::Acquire),
-            HOST_START_MENU => s.start_tap_state.load(Ordering::Acquire),
-            HOST_SYSTEM_SETTINGS => s.settings_tap_state.load(Ordering::Acquire),
-            _ => TAP_STATE_NONE,
-        }
+    unsafe fn read_host_state(&mut self) -> u32 {
+        AcquireSRWLockShared(&mut self.lock);
+        let st = if !self.shared_view.is_null() {
+            let s = &*self.shared_view;
+            match self.host_kind {
+                HOST_EXPLORER => s.tap_state.load(Ordering::Acquire),
+                HOST_FOLDERS => s.folder_state.load(Ordering::Acquire),
+                HOST_START_MENU => s.start_tap_state.load(Ordering::Acquire),
+                HOST_SYSTEM_SETTINGS => s.settings_tap_state.load(Ordering::Acquire),
+                _ => TAP_STATE_NONE,
+            }
+        } else {
+            TAP_STATE_NONE
+        };
+        ReleaseSRWLockShared(&mut self.lock);
+        st
+    }
+
+    unsafe fn close_shared_ipc(&mut self) {
+        AcquireSRWLockExclusive(&mut self.lock);
+        let view = self.shared_view;
+        let map = self.shared_mapping;
+        let ev = self.update_event;
+        self.shared_view = null_mut();
+        self.shared_mapping = null_mut();
+        self.update_event = null_mut();
+        ReleaseSRWLockExclusive(&mut self.lock);
+        if !view.is_null() { UnmapViewOfFile(view as *const c_void); }
+        if !map.is_null() { CloseHandle(map); }
+        if !ev.is_null() { CloseHandle(ev); }
     }
 
     unsafe fn open_shared_ipc(&mut self) {
@@ -2522,6 +2634,7 @@ impl TapEngine {
                     if (*s).magic.load(Ordering::Acquire) == SHARED_MAGIC
                         && (*s).version.load(Ordering::Acquire) == SHARED_VERSION
                     {
+                        AcquireSRWLockExclusive(&mut self.lock);
                         self.shared_mapping = map;
                         self.shared_view = s;
                         let ov = (*s).test_host_override.load(Ordering::Acquire);
@@ -2530,7 +2643,11 @@ impl TapEngine {
                         else if self.is_real_explorer_exe {
                             self.host_kind = explorer_role((*s).taskbar_owner.load(Ordering::Acquire), GetCurrentProcessId());
                         }
-                        self.write_host_pid_and_state(GetCurrentProcessId(), TAP_STATE_STARTING);
+                        let is_shutdown = (*s).shutdown.load(Ordering::Acquire) != 0;
+                        ReleaseSRWLockExclusive(&mut self.lock);
+                        if !is_shutdown && self.standby.load(Ordering::Acquire) == 0 {
+                            self.write_host_pid_and_state(GetCurrentProcessId(), TAP_STATE_STARTING);
+                        }
                     } else {
                         UnmapViewOfFile(view);
                         CloseHandle(map);
@@ -2549,16 +2666,21 @@ impl TapEngine {
             };
             let ev = OpenEventW(SYNCHRONIZE | EVENT_MODIFY_STATE, 0, ev_name);
             if !ev.is_null() {
+                AcquireSRWLockExclusive(&mut self.lock);
                 self.update_event = ev;
+                ReleaseSRWLockExclusive(&mut self.lock);
             }
         }
     }
 
-    unsafe fn read_shared_settings(&self) -> BackdropSettings {
-        if self.shutting_down.load(Ordering::Acquire) != 0 {
+    unsafe fn read_shared_settings(&mut self) -> BackdropSettings {
+        if self.shutting_down.load(Ordering::Acquire) != 0
+            || self.standby.load(Ordering::Acquire) != 0
+        {
             return BackdropSettings::default_native();
         }
-        if !self.shared_view.is_null() {
+        AcquireSRWLockShared(&mut self.lock);
+        let cfg = if !self.shared_view.is_null() {
             let s = &*self.shared_view;
             let main = s.shell_transparency.load(Ordering::Acquire).min(100);
             let explorer_transparency = match s.explorer_transparency.load(Ordering::Acquire) {
@@ -2569,7 +2691,7 @@ impl TapEngine {
                 0 => main,
                 encoded => (encoded - 1).min(100),
             };
-            let cfg = BackdropSettings {
+            BackdropSettings {
                 taskbar_enabled: s.enabled.load(Ordering::Acquire) != 0,
                 taskbar_mode: s.mode.load(Ordering::Acquire),
                 taskbar_transparency: s.transparency.load(Ordering::Acquire).min(100),
@@ -2591,11 +2713,12 @@ impl TapEngine {
                 start_folder_transparency: s.start_folder_transparency.load(Ordering::Acquire).saturating_sub(1).min(100),
                 settings_tint_argb: s.settings_tint_argb.load(Ordering::Acquire),
                 settings_transparency,
-            };
-            cfg
+            }
         } else {
             BackdropSettings::default_native()
-        }
+        };
+        ReleaseSRWLockShared(&mut self.lock);
+        cfg
     }
 
     fn host_xaml_enabled(&self, settings: BackdropSettings) -> bool {
@@ -2670,7 +2793,7 @@ impl TapEngine {
                         && confirmed == s.start_refresh.load(Ordering::Acquire);
                     if ready { s.start_confirmed.store(confirmed, Ordering::Release); }
                     if self.shutting_down.load(Ordering::Acquire) == 0 && s.enable_start_menu.load(Ordering::Acquire) != 0 {
-                        self.write_host_state(if ready { TAP_STATE_APPLIED } else { TAP_STATE_WATCHING });
+                        s.start_tap_state.store(if ready { TAP_STATE_APPLIED } else { TAP_STATE_WATCHING }, Ordering::Release);
                     }
                 }
                 HOST_SYSTEM_SETTINGS => {
@@ -2682,26 +2805,33 @@ impl TapEngine {
         if self.host_kind == HOST_EXPLORER { fills } else { shell_cnt }
     }
 
-    unsafe fn publish_folders(&self, count: u32) {
-        if self.shared_view.is_null() { return; }
-        let s = &*self.shared_view;
-        if self.host_kind == HOST_FOLDERS {
-            s.folder_windows.store(count, Ordering::Release);
-        } else if self.host_kind == HOST_EXPLORER {
-            s.explorer_themed_windows.store(count, Ordering::Release);
+    unsafe fn publish_folders(&mut self, count: u32) {
+        AcquireSRWLockShared(&mut self.lock);
+        if !self.shared_view.is_null() {
+            let s = &*self.shared_view;
+            if self.host_kind == HOST_FOLDERS {
+                s.folder_windows.store(count, Ordering::Release);
+            } else if self.host_kind == HOST_EXPLORER {
+                s.explorer_themed_windows.store(count, Ordering::Release);
+            }
         }
+        ReleaseSRWLockShared(&mut self.lock);
     }
 
-    unsafe fn record_apply_hr(&self, hr: i32) {
+    unsafe fn record_apply_hr(&mut self, hr: i32) {
+        AcquireSRWLockShared(&mut self.lock);
         if !self.shared_view.is_null() && self.host_kind == HOST_EXPLORER {
             (*self.shared_view).diag_last_apply_hr.store(hr, Ordering::Release);
         }
+        ReleaseSRWLockShared(&mut self.lock);
     }
 
-    unsafe fn record_hresult(&self, hr: i32) {
+    unsafe fn record_hresult(&mut self, hr: i32) {
+        AcquireSRWLockShared(&mut self.lock);
         if !self.shared_view.is_null() {
             (*self.shared_view).last_hresult.store(hr, Ordering::Release);
         }
+        ReleaseSRWLockShared(&mut self.lock);
     }
 
     unsafe fn destroy(&mut self) {
@@ -2757,6 +2887,8 @@ impl TapEngine {
         Self::add_ref(engine);
         let thread = CreateThread(null_mut(), 0, worker_thread_proc, engine as *mut c_void, 0, null_mut());
         if thread.is_null() {
+            (*engine).watcher = null_mut();
+            com_release(watcher as *mut c_void);
             Self::release(engine);
             return false;
         }
@@ -2842,8 +2974,18 @@ impl TapEngine {
         } else {
             settings.taskbar_enabled
         };
-        let check_start = self.host_kind == HOST_START_MENU && !self.shared_view.is_null();
-        let request = if check_start { (*self.shared_view).start_refresh.load(Ordering::Acquire) } else { 0 };
+        let (check_start, request) = if self.host_kind == HOST_START_MENU {
+            AcquireSRWLockShared(&mut self.lock);
+            let res = if !self.shared_view.is_null() {
+                (true, (*self.shared_view).start_refresh.load(Ordering::Acquire))
+            } else {
+                (false, 0)
+            };
+            ReleaseSRWLockShared(&mut self.lock);
+            res
+        } else {
+            (false, 0)
+        };
         let mut verified = false;
         let active_trans = settings.target_transparency(self.host_kind, snap.kind);
         let active_mode = settings.target_mode(snap.kind, active_trans);
@@ -3086,12 +3228,22 @@ impl TapEngine {
         }
 
         if check_start && snap.kind == TARGET_KIND_SHELL_BACKDROP && active_enabled {
-            (*self.shared_view).start_checks.fetch_add(1, Ordering::Relaxed);
+            AcquireSRWLockShared(&mut self.lock);
+            if !self.shared_view.is_null() {
+                (*self.shared_view).start_checks.fetch_add(1, Ordering::Relaxed);
+            }
+            ReleaseSRWLockShared(&mut self.lock);
         }
         let mut orphan_orig = if original_fill_updated { new_original_fill } else { null_mut() };
         let mut orphan_brush = if applied_brush_updated { new_applied_brush } else { null_mut() };
         let mut orphan_orig_st = if original_stroke_updated { new_original_stroke } else { null_mut() };
         let mut orphan_st = if applied_stroke_updated { new_applied_stroke } else { null_mut() };
+        // Never invoke com_release() while holding self.lock: releasing a XAML brush can
+        // reenter OnVisualTreeChange on this same UI thread and self-deadlock on SRWLOCK.
+        let mut old_orig_fill = null_mut();
+        let mut old_applied_brush = null_mut();
+        let mut old_orig_stroke = null_mut();
+        let mut old_applied_stroke = null_mut();
 
         AcquireSRWLockExclusive(&mut self.lock);
         for t in self.targets.iter_mut() {
@@ -3104,12 +3256,12 @@ impl TapEngine {
                 t.had_local_stroke = new_had_local_stroke;
                 t.opacity_overridden = new_opacity_overridden;
                 if original_fill_updated {
-                    if !t.original_fill.is_null() { com_release(t.original_fill); }
+                    old_orig_fill = t.original_fill;
                     t.original_fill = orphan_orig;
                     orphan_orig = null_mut();
                 }
                 if applied_brush_updated {
-                    if !t.applied_brush.is_null() { com_release(t.applied_brush); }
+                    old_applied_brush = t.applied_brush;
                     t.applied_brush = orphan_brush;
                     orphan_brush = null_mut();
                     t.applied_mode = active_mode;
@@ -3117,12 +3269,12 @@ impl TapEngine {
                     t.applied_tint = active_tint;
                 }
                 if original_stroke_updated {
-                    if !t.original_stroke.is_null() { com_release(t.original_stroke); }
+                    old_orig_stroke = t.original_stroke;
                     t.original_stroke = orphan_orig_st;
                     orphan_orig_st = null_mut();
                 }
                 if applied_stroke_updated {
-                    if !t.applied_stroke.is_null() { com_release(t.applied_stroke); }
+                    old_applied_stroke = t.applied_stroke;
                     t.applied_stroke = orphan_st;
                     orphan_st = null_mut();
                     t.applied_border_argb = active_border;
@@ -3137,6 +3289,10 @@ impl TapEngine {
         }
         ReleaseSRWLockExclusive(&mut self.lock);
 
+        if !old_orig_fill.is_null() { com_release(old_orig_fill); }
+        if !old_applied_brush.is_null() { com_release(old_applied_brush); }
+        if !old_orig_stroke.is_null() { com_release(old_orig_stroke); }
+        if !old_applied_stroke.is_null() { com_release(old_applied_stroke); }
         if !orphan_orig.is_null() { com_release(orphan_orig); }
         if !orphan_brush.is_null() { com_release(orphan_brush); }
         if !orphan_orig_st.is_null() { com_release(orphan_orig_st); }
@@ -3275,28 +3431,23 @@ impl TapEngine {
             return;
         }
 
-        if !self.shared_view.is_null() && self.host_kind == HOST_EXPLORER {
-            (*self.shared_view).diag_total_nodes.fetch_add(1, Ordering::Relaxed);
-        }
-
         let mut flags = 0u8;
         let mut candidate_kind = 0u8;
+        let mut diag_frame = false;
+        let mut diag_bg = false;
+        let mut diag_fill = false;
 
         if self.host_kind == HOST_EXPLORER {
             if wstr_ends_with_ascii(element.elem_type, b"TaskbarFrame") {
                 flags |= FLAG_TASKBAR_FRAME;
-                if !self.shared_view.is_null() {
-                    (*self.shared_view).diag_frames_seen.fetch_add(1, Ordering::Relaxed);
-                }
+                diag_frame = true;
             }
             if wstr_ends_with_ascii(element.elem_type, b"TaskbarBackground") {
                 if wstr_contains_ascii(element.name, b"Flyout") {
                     flags |= FLAG_FLYOUT_BG;
                 } else {
                     flags |= FLAG_TASKBAR_BG;
-                    if !self.shared_view.is_null() {
-                        (*self.shared_view).diag_bgs_seen.fetch_add(1, Ordering::Relaxed);
-                    }
+                    diag_bg = true;
                 }
             }
             if wstr_contains_ascii(element.name, b"Flyout") {
@@ -3307,9 +3458,7 @@ impl TapEngine {
             }
 
             if wstr_eq_ascii(element.name, b"BackgroundFill") {
-                if !self.shared_view.is_null() {
-                    (*self.shared_view).diag_fills_seen.fetch_add(1, Ordering::Relaxed);
-                }
+                diag_fill = true;
                 candidate_kind = TARGET_KIND_FILL;
             } else if wstr_eq_ascii(element.name, b"BackgroundStroke")
                 || wstr_eq_ascii(element.name, b"ScreenEdgeStroke")
@@ -3341,6 +3490,13 @@ impl TapEngine {
         let mut matched_count = 0usize;
 
         AcquireSRWLockExclusive(&mut self.lock);
+        if !self.shared_view.is_null() && self.host_kind == HOST_EXPLORER {
+            let s = &*self.shared_view;
+            s.diag_total_nodes.fetch_add(1, Ordering::Relaxed);
+            if diag_frame { s.diag_frames_seen.fetch_add(1, Ordering::Relaxed); }
+            if diag_bg { s.diag_bgs_seen.fetch_add(1, Ordering::Relaxed); }
+            if diag_fill { s.diag_fills_seen.fetch_add(1, Ordering::Relaxed); }
+        }
         if !self.nodes.is_null() {
             (*self.nodes).insert(element.handle, relation.parent, flags);
 
@@ -3591,14 +3747,17 @@ impl TapEngine {
             return false;
         }
 
-        if self.host_xaml_enabled(settings) {
+        // Never mutate XAML brushes synchronously inside OnVisualTreeChange (which runs
+        // inside Windows.UI.Xaml.dll's AdviseVisualTreeChange / tree-mutation walk and can
+        // trigger 0xc000027b E_UNEXPECTED FailFast). Schedule async apply on the worker thread.
+        if self.standby.load(Ordering::Acquire) == 0 && self.host_xaml_enabled(settings) {
             self.mark_start_layout();
-            let mut has_access: u8 = 0;
-            if disp.is_null() || (disp_has_thread_access(disp, &mut has_access) >= 0 && has_access != 0) {
-                self.apply_to_target_on_ui_thread(target_handle, settings);
-            } else {
-                Self::dispatch_apply_all(self as *mut TapEngine, settings, 0);
+            self.pending_apply.store(1, Ordering::Release);
+            AcquireSRWLockShared(&mut self.lock);
+            if !self.update_event.is_null() {
+                SetEvent(self.update_event);
             }
+            ReleaseSRWLockShared(&mut self.lock);
         }
         true
     }
@@ -3660,6 +3819,73 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
             -1
         };
 
+        let is_resident_explorer = (*engine).host_kind == HOST_EXPLORER && (*engine).is_real_explorer_exe;
+
+        // Process-scoped handoff across TapSite instances and across DLL rebuild hashes.
+        // On Windows 11 24H2 explorer.exe, calling AdviseVisualTreeChange a second time in
+        // the same process triggers a Microsoft fail-fast in Windows.UI.Xaml.dll!GiveRootsToCallback
+        // -> Diagnostics::GetRuntimeElement (0xc000027b / E_UNEXPECTED) on twinui.pcshell.dll.
+        // For HOST_EXPLORER we therefore attach and advise ONCE for the lifetime of explorer.exe,
+        // restoring native appearance and sleeping on Local\TS.TapWake.<pid> whenever the host
+        // exits, and any subsequent launch simply wakes the resident tap without re-advising.
+        let self_pid = GetCurrentProcessId();
+        let mut mtx_name = [0u16; 64];
+        let mut stop_name = [0u16; 64];
+        let mut wake_name = [0u16; 64];
+        let proc_mtx = CreateMutexW(null_mut(), 0, format_pid_object_name(b"Local\\TS.TapMtx.", self_pid, &mut mtx_name));
+        let proc_stop = if is_resident_explorer {
+            null_mut()
+        } else {
+            CreateEventW(null_mut(), 1, 0, format_pid_object_name(b"Local\\TS.TapStop.", self_pid, &mut stop_name))
+        };
+        let mut wake_event: *mut c_void = null_mut();
+        let mut owns_proc_mtx = false;
+        if !proc_mtx.is_null() {
+            if is_resident_explorer {
+                let w = WaitForSingleObject(proc_mtx, 0);
+                if w == WAIT_OBJECT_0 || w == WAIT_ABANDONED {
+                    owns_proc_mtx = true;
+                    wake_event = CreateEventW(
+                        null_mut(),
+                        0, // auto-reset so a wake signaled right before standby is never lost
+                        0,
+                        format_pid_object_name(b"Local\\TS.TapWake.", self_pid, &mut wake_name),
+                    );
+                } else {
+                    // Another resident tap already owns this explorer.exe: wake it and exit
+                    // without calling AdviseVisualTreeChange a second time.
+                    let existing_wake = OpenEventW(
+                        EVENT_MODIFY_STATE,
+                        0,
+                        format_pid_object_name(b"Local\\TS.TapWake.", self_pid, &mut wake_name),
+                    );
+                    if !existing_wake.is_null() {
+                        SetEvent(existing_wake);
+                        CloseHandle(existing_wake);
+                    }
+                }
+            } else {
+                for _ in 0..35 {
+                    if !proc_stop.is_null() { SetEvent(proc_stop); }
+                    let w = WaitForSingleObject(proc_mtx, 100);
+                    if w == WAIT_OBJECT_0 || w == WAIT_ABANDONED {
+                        owns_proc_mtx = true;
+                        break;
+                    }
+                    if (*engine).shutting_down.load(Ordering::Acquire) != 0
+                        || ACTIVE_GENERATION.load(Ordering::Acquire) != (*engine).generation
+                    {
+                        break;
+                    }
+                }
+                if owns_proc_mtx && !proc_stop.is_null() {
+                    ResetEvent(proc_stop);
+                }
+            }
+        } else {
+            owns_proc_mtx = true;
+        }
+
         let mut advised = false;
         AcquireSRWLockExclusive(&mut (*engine).lock);
         let vts_init = (*engine).vts;
@@ -3670,16 +3896,22 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
 
         // A separate folder process has no taskbar tree. Only its Win32 panes
         // need updates, so don't subscribe to unrelated XAML changes.
-        if (*engine).host_kind == HOST_FOLDERS {
+        if !owns_proc_mtx {
+            (*engine).shutting_down.store(1, Ordering::Release);
+        } else if (*engine).host_kind == HOST_FOLDERS {
             (*engine).write_host_state(TAP_STATE_APPLIED);
         } else if !vts_init.is_null() && !watcher_init.is_null() {
+            // Always mark `advised = true` so non-resident shutdown unconditionally calls
+            // vts_unadvise() even if Windows 11 24H2 returns partial E_UNEXPECTED (0x8000FFFF).
+            advised = true;
             let hr = vts_advise(vts_init, watcher_init);
             (*engine).record_hresult(hr);
+            AcquireSRWLockShared(&mut (*engine).lock);
             if !(*engine).shared_view.is_null() && (*engine).host_kind == HOST_EXPLORER {
                 (*(*engine).shared_view).diag_advise_hr.store(hr, Ordering::Release);
             }
-            if hr >= 0 {
-                advised = true;
+            ReleaseSRWLockShared(&mut (*engine).lock);
+            if hr >= 0 || (*engine).locked_target_count() > 0 {
                 (*engine).write_host_state(TAP_STATE_WATCHING);
             }
         }
@@ -3696,194 +3928,275 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
         let mut last_heartbeat = 0u32;
         let mut stale_heartbeat_ticks = 0u32;
 
-        while (*engine).shutting_down.load(Ordering::Acquire) == 0
-            && ACTIVE_GENERATION.load(Ordering::Acquire) == (*engine).generation
-        {
-            (*engine).open_shared_ipc();
+        'session: loop {
+            while (*engine).shutting_down.load(Ordering::Acquire) == 0
+                && (is_resident_explorer || ACTIVE_GENERATION.load(Ordering::Acquire) == (*engine).generation)
+            {
+                (*engine).open_shared_ipc();
 
-            if !(*engine).shared_view.is_null() {
-                let s = &*(*engine).shared_view;
-                let hpid = s.host_pid.load(Ordering::Acquire);
-                if hpid != 0 && hpid != watched_host_pid {
-                    if !host_proc.is_null() {
-                        CloseHandle(host_proc);
-                    }
-                    host_proc = OpenProcess(SYNCHRONIZE, 0, hpid);
-                    watched_host_pid = hpid;
-                    last_heartbeat = s.host_heartbeat.load(Ordering::Acquire);
-                    stale_heartbeat_ticks = 0;
-                }
-
-                // All exits share the restoration pass below.
-                if s.shutdown.load(Ordering::Acquire) != 0 { break; }
-
-                let seq = s.command_seq.load(Ordering::Acquire);
-                if is_start {
-                    let changed = seq != last_seq;
-                    let settings = if changed { (*engine).read_shared_settings() } else { last_settings };
-                    let layout = (*engine).start_layout_dirty.swap(0, Ordering::AcqRel) != 0;
-                    let refresh = changed && (last_seq == 0 || settings == last_settings || !settings.same_start(&last_settings));
-                    let apply = start_refresh.poll(GetTickCount64(), settings.shell_start_enabled,
-                        s.start_refresh.load(Ordering::Acquire), refresh, layout);
-                    if apply || (!settings.shell_start_enabled && last_settings.shell_start_enabled) {
-                        TapEngine::dispatch_apply_all(engine, settings, 300);
-                        (*engine).locked_target_count();
-                    }
-                    last_settings = settings;
-                    last_seq = seq;
-                } else if seq != last_seq {
-                    let settings = (*engine).read_shared_settings();
-                    // Only wake this host's XAML dispatcher when settings affecting it changed,
-                    // or on explicit reapplication (last_seq == 0 or identical forced refresh).
-                    let should_dispatch = match (*engine).host_kind {
-                        HOST_FOLDERS => false,
-                        HOST_EXPLORER => last_seq == 0 || settings == last_settings || !settings.same_taskbar(&last_settings),
-                        HOST_SYSTEM_SETTINGS => last_seq == 0 || settings == last_settings || !settings.same_settings(&last_settings),
-                        _ => false,
-                    };
-                    if should_dispatch {
-                        TapEngine::dispatch_apply_all(engine, settings, 300);
-                    }
-                    last_settings = settings;
-                    if (*engine).is_real_explorer_exe && !(*engine).explorer_mgr.is_null() {
-                        let n_cab = (*(*engine).explorer_mgr).sync_cabinets(settings, shell_wake);
-                        (*engine).publish_folders(n_cab);
-                    }
-                    last_seq = seq;
-                    if (*engine).host_kind == HOST_EXPLORER {
-                        s.applied_seq.store(seq, Ordering::Release);
-                    }
-                    if (*engine).locked_target_count() > 0 {
-                        (*engine).write_host_state(TAP_STATE_APPLIED);
-                    }
-                } else if (*engine).is_real_explorer_exe && last_settings.shell_explorer_enabled
-                    && !(*engine).explorer_mgr.is_null()
-                {
-                    // A new folder can wake us without changing the settings sequence.
-                    let count = (*(*engine).explorer_mgr).sync_cabinets(last_settings, shell_wake);
-                    (*engine).publish_folders(count);
-                }
-            }
-
-            let mut handles: [*mut c_void; 3] = [null_mut(); 3];
-            let mut count = 0u32;
-            let mut host_idx = 99u32;
-
-            if !(*engine).stop_event.is_null() {
-                handles[count as usize] = (*engine).stop_event;
-                count += 1;
-            }
-            if !(*engine).update_event.is_null() {
-                handles[count as usize] = (*engine).update_event;
-                count += 1;
-            }
-            if !host_proc.is_null() {
-                host_idx = count;
-                handles[count as usize] = host_proc;
-                count += 1;
-            }
-
-            if count == 0 {
-                Sleep(150);
-                continue;
-            }
-
-            // Sleep indefinitely in Explorer when no periodic cabinet polling or pending watch is needed;
-            // otherwise poll at a low cadence (750ms for new Explorer windows, 1000ms for AppContainer heartbeat).
-            let wait_ms = if !host_proc.is_null() {
-                if (*engine).is_real_explorer_exe && last_settings.shell_explorer_enabled {
-                    750
-                } else if !is_start && (*engine).read_host_state() == TAP_STATE_WATCHING {
-                    500
-                } else {
-                    0xFFFFFFFF
-                }
-            } else {
-                1000
-            };
-
-            let wait_ms = if is_start {
-                start_refresh.wait(GetTickCount64(), wait_ms)
-            } else if (*engine).is_real_explorer_exe && !(*engine).explorer_mgr.is_null() {
-                let next = (*(*engine).explorer_mgr).next_refresh;
-                if next == 0 { wait_ms } else { next.saturating_sub(GetTickCount64()).min(wait_ms as u64) as u32 }
-            } else {
-                wait_ms
-            };
-            let wait = WaitForMultipleObjects(count, handles.as_ptr(), 0, wait_ms);
-            if wait == WAIT_OBJECT_0 && !(*engine).stop_event.is_null() {
-                break;
-            }
-            if host_idx < 3 && wait == WAIT_OBJECT_0 + host_idx {
-                CloseHandle(host_proc);
-                host_proc = null_mut();
-                break;
-            }
-            shell_wake = wait != WAIT_TIMEOUT;
-            if wait == WAIT_TIMEOUT {
                 if !(*engine).shared_view.is_null() {
                     let s = &*(*engine).shared_view;
-
-                    // AppContainer crash auto-restore when OpenProcess(SYNCHRONIZE) isn't permitted
-                    if host_proc.is_null() && watched_host_pid != 0
-                        && (!(*engine).is_real_explorer_exe || wait_ms >= 1000)
-                    {
-                        let hb = s.host_heartbeat.load(Ordering::Acquire);
-                        if hb != 0 {
-                            if hb == last_heartbeat {
-                                stale_heartbeat_ticks += 1;
-                                if stale_heartbeat_ticks >= 7 {
-                                    break; // Host process died without setting shutdown
-                                }
-                            } else {
-                                last_heartbeat = hb;
-                                stale_heartbeat_ticks = 0;
-                            }
+                    let hpid = s.host_pid.load(Ordering::Acquire);
+                    if hpid != 0 && hpid != watched_host_pid {
+                        if !host_proc.is_null() {
+                            CloseHandle(host_proc);
                         }
+                        host_proc = OpenProcess(SYNCHRONIZE, 0, hpid);
+                        watched_host_pid = hpid;
+                        last_heartbeat = s.host_heartbeat.load(Ordering::Acquire);
+                        stale_heartbeat_ticks = 0;
                     }
 
-                    let settings = (*engine).read_shared_settings();
+                    // All exits share the restoration pass below.
+                    if s.shutdown.load(Ordering::Acquire) != 0 { break; }
+
                     let seq = s.command_seq.load(Ordering::Acquire);
-                    if !is_start && seq == last_seq
-                        && (*engine).host_xaml_enabled(settings)
-                        && (*engine).read_host_state() == TAP_STATE_WATCHING
-                        && (*engine).locked_target_count() > 0
+                    let pending_apply = (*engine).pending_apply.swap(0, Ordering::AcqRel) != 0;
+                    if is_start {
+                        let changed = seq != last_seq;
+                        let settings = if changed || pending_apply { (*engine).read_shared_settings() } else { last_settings };
+                        let layout = (*engine).start_layout_dirty.swap(0, Ordering::AcqRel) != 0 || pending_apply;
+                        let refresh = changed && (last_seq == 0 || settings == last_settings || !settings.same_start(&last_settings));
+                        let apply = start_refresh.poll(GetTickCount64(), settings.shell_start_enabled,
+                            s.start_refresh.load(Ordering::Acquire), refresh, layout) || (pending_apply && settings.shell_start_enabled);
+                        if apply || (!settings.shell_start_enabled && last_settings.shell_start_enabled) {
+                            TapEngine::dispatch_apply_all(engine, settings, 300);
+                            (*engine).locked_target_count();
+                        }
+                        last_settings = settings;
+                        last_seq = seq;
+                    } else if seq != last_seq || pending_apply {
+                        let settings = (*engine).read_shared_settings();
+                        // Only wake this host's XAML dispatcher when settings affecting it changed,
+                        // a new target arrived asynchronously, or on explicit reapplication.
+                        let should_dispatch = match (*engine).host_kind {
+                            HOST_FOLDERS => false,
+                            HOST_EXPLORER => pending_apply || last_seq == 0 || settings == last_settings || !settings.same_taskbar(&last_settings),
+                            HOST_SYSTEM_SETTINGS => pending_apply || last_seq == 0 || settings == last_settings || !settings.same_settings(&last_settings),
+                            _ => false,
+                        };
+                        if should_dispatch {
+                            TapEngine::dispatch_apply_all(engine, settings, 300);
+                        }
+                        last_settings = settings;
+                        if (*engine).is_real_explorer_exe && !(*engine).explorer_mgr.is_null() {
+                            let n_cab = (*(*engine).explorer_mgr).sync_cabinets(settings, shell_wake);
+                            (*engine).publish_folders(n_cab);
+                        }
+                        last_seq = seq;
+                        if (*engine).host_kind == HOST_EXPLORER {
+                            s.applied_seq.store(seq, Ordering::Release);
+                        }
+                        if (*engine).locked_target_count() > 0 {
+                            (*engine).write_host_state(TAP_STATE_APPLIED);
+                        }
+                    } else if (*engine).is_real_explorer_exe && last_settings.shell_explorer_enabled
+                        && !(*engine).explorer_mgr.is_null()
                     {
-                        TapEngine::dispatch_apply_all(engine, settings, 250);
-                        (*engine).write_host_state(TAP_STATE_APPLIED);
+                        // A new folder can wake us without changing the settings sequence.
+                        let count = (*(*engine).explorer_mgr).sync_cabinets(last_settings, shell_wake);
+                        (*engine).publish_folders(count);
+                    }
+                }
+
+                let mut handles: [*mut c_void; 4] = [null_mut(); 4];
+                let mut count = 0u32;
+                let mut proc_stop_idx = 99u32;
+                let mut host_idx = 99u32;
+
+                if !(*engine).stop_event.is_null() {
+                    handles[count as usize] = (*engine).stop_event;
+                    count += 1;
+                }
+                if !proc_stop.is_null() {
+                    proc_stop_idx = count;
+                    handles[count as usize] = proc_stop;
+                    count += 1;
+                }
+                if !(*engine).update_event.is_null() {
+                    handles[count as usize] = (*engine).update_event;
+                    count += 1;
+                }
+                if !host_proc.is_null() {
+                    host_idx = count;
+                    handles[count as usize] = host_proc;
+                    count += 1;
+                }
+
+                if count == 0 {
+                    Sleep(150);
+                    continue;
+                }
+
+                // Sleep indefinitely in Explorer when no periodic cabinet polling or pending watch is needed;
+                // otherwise poll at a low cadence (750ms for new Explorer windows, 1000ms for AppContainer heartbeat).
+                let wait_ms = if !host_proc.is_null() {
+                    if (*engine).is_real_explorer_exe && last_settings.shell_explorer_enabled {
+                        750
+                    } else if !is_start && (*engine).read_host_state() == TAP_STATE_WATCHING {
+                        500
+                    } else {
+                        0xFFFFFFFF
+                    }
+                } else {
+                    1000
+                };
+
+                let wait_ms = if is_start {
+                    start_refresh.wait(GetTickCount64(), wait_ms)
+                } else if (*engine).is_real_explorer_exe && !(*engine).explorer_mgr.is_null() {
+                    let next = (*(*engine).explorer_mgr).next_refresh;
+                    if next == 0 { wait_ms } else { next.saturating_sub(GetTickCount64()).min(wait_ms as u64) as u32 }
+                } else {
+                    wait_ms
+                };
+                let wait = WaitForMultipleObjects(count, handles.as_ptr(), 0, wait_ms);
+                if wait == WAIT_OBJECT_0 && !(*engine).stop_event.is_null() {
+                    break;
+                }
+                if proc_stop_idx < 4 && wait == WAIT_OBJECT_0 + proc_stop_idx {
+                    break;
+                }
+                if host_idx < 4 && wait == WAIT_OBJECT_0 + host_idx {
+                    CloseHandle(host_proc);
+                    host_proc = null_mut();
+                    break;
+                }
+                shell_wake = wait != WAIT_TIMEOUT;
+                if wait == WAIT_TIMEOUT {
+                    if !(*engine).shared_view.is_null() {
+                        let s = &*(*engine).shared_view;
+
+                        // AppContainer crash auto-restore when OpenProcess(SYNCHRONIZE) isn't permitted
+                        if host_proc.is_null() && watched_host_pid != 0
+                            && (!(*engine).is_real_explorer_exe || wait_ms >= 1000)
+                        {
+                            let hb = s.host_heartbeat.load(Ordering::Acquire);
+                            if hb != 0 {
+                                if hb == last_heartbeat {
+                                    stale_heartbeat_ticks += 1;
+                                    if stale_heartbeat_ticks >= 7 {
+                                        break; // Host process died without setting shutdown
+                                    }
+                                } else {
+                                    last_heartbeat = hb;
+                                    stale_heartbeat_ticks = 0;
+                                }
+                            }
+                        }
+
+                        let settings = (*engine).read_shared_settings();
+                        let seq = s.command_seq.load(Ordering::Acquire);
+                        if !is_start && seq == last_seq
+                            && (*engine).host_xaml_enabled(settings)
+                            && (*engine).read_host_state() == TAP_STATE_WATCHING
+                            && (*engine).locked_target_count() > 0
+                        {
+                            TapEngine::dispatch_apply_all(engine, settings, 250);
+                            (*engine).write_host_state(TAP_STATE_APPLIED);
+                        }
                     }
                 }
             }
-        }
 
-        // Shutdown sequence
-        let is_current_gen = ACTIVE_GENERATION.load(Ordering::Acquire) == (*engine).generation;
-        (*engine).shutting_down.store(1, Ordering::Release);
-        if is_current_gen {
-            (*engine).write_host_state(TAP_STATE_SHUTTING_DOWN);
-        }
-
-        let native = BackdropSettings::default_native();
-        TapEngine::dispatch_apply_all(engine, native, 450);
-
-        if (*engine).is_real_explorer_exe && !(*engine).explorer_mgr.is_null() {
-            (*(*engine).explorer_mgr).restore_all_cabinets(true);
-            if is_current_gen && !(*engine).shared_view.is_null() {
-                (*engine).publish_folders(0);
+            if !owns_proc_mtx {
+                break 'session;
             }
+
+            // Restore native appearance before entering standby or shutting down.
+            (*engine).standby.store(1, Ordering::Release);
+            let is_current_gen = is_resident_explorer || ACTIVE_GENERATION.load(Ordering::Acquire) == (*engine).generation;
+            if !is_resident_explorer {
+                (*engine).shutting_down.store(1, Ordering::Release);
+                if is_current_gen {
+                    (*engine).write_host_state(TAP_STATE_SHUTTING_DOWN);
+                }
+            }
+
+            let native = BackdropSettings::default_native();
+            TapEngine::dispatch_apply_all(engine, native, 1500);
+
+            if (*engine).is_real_explorer_exe && !(*engine).explorer_mgr.is_null() {
+                (*(*engine).explorer_mgr).restore_all_cabinets(true);
+                if is_current_gen {
+                    (*engine).publish_folders(0);
+                }
+            }
+
+            if is_current_gen {
+                (*engine).write_host_pid_and_state(0, TAP_STATE_NONE);
+            }
+
+            if !host_proc.is_null() {
+                CloseHandle(host_proc);
+                host_proc = null_mut();
+            }
+            watched_host_pid = 0;
+            last_seq = 0;
+            last_settings = BackdropSettings::default_native();
+            shell_wake = false;
+
+            if is_resident_explorer && (*engine).shutting_down.load(Ordering::Acquire) == 0 && !wake_event.is_null() {
+                // Release all kernel handles to the exited Taskbar Studio session and sleep
+                // at 0% CPU until a future launch signals Local\TS.TapWake.<pid>.
+                (*engine).close_shared_ipc();
+                loop {
+                    let mut wait_handles: [*mut c_void; 2] = [wake_event, null_mut()];
+                    let mut wcnt = 1u32;
+                    if !(*engine).stop_event.is_null() {
+                        wait_handles[1] = (*engine).stop_event;
+                        wcnt = 2;
+                    }
+                    let w = WaitForMultipleObjects(wcnt, wait_handles.as_ptr(), 0, 0xFFFFFFFF);
+                    if w != WAIT_OBJECT_0 || (*engine).shutting_down.load(Ordering::Acquire) != 0 {
+                        break 'session;
+                    }
+
+                    let mut resumed = false;
+                    for _ in 0..20 {
+                        if (*engine).shutting_down.load(Ordering::Acquire) != 0 {
+                            break 'session;
+                        }
+                        (*engine).open_shared_ipc();
+                        AcquireSRWLockShared(&mut (*engine).lock);
+                        let active_ipc = !(*engine).shared_view.is_null()
+                            && (*(*engine).shared_view).shutdown.load(Ordering::Acquire) == 0
+                            && (*(*engine).shared_view).host_pid.load(Ordering::Acquire) != 0;
+                        ReleaseSRWLockShared(&mut (*engine).lock);
+                        if active_ipc {
+                            resumed = true;
+                            break;
+                        }
+                        (*engine).close_shared_ipc();
+                        Sleep(25);
+                    }
+                    if resumed {
+                        (*engine).standby.store(0, Ordering::Release);
+                        let target_cnt = (*engine).locked_target_count();
+                        (*engine).write_host_pid_and_state(
+                            self_pid,
+                            if target_cnt > 0 { TAP_STATE_APPLIED } else { TAP_STATE_WATCHING },
+                        );
+                        (*engine).pending_apply.store(1, Ordering::Release);
+                        continue 'session;
+                    }
+                }
+            }
+
+            break 'session;
         }
 
+        // Final teardown sequence (non-resident hosts, or if explorer.exe stopped us).
+        (*engine).shutting_down.store(1, Ordering::Release);
         AcquireSRWLockExclusive(&mut (*engine).lock);
         let vts_end = (*engine).vts; (*engine).vts = null_mut();
         let watcher_end = (*engine).watcher; (*engine).watcher = null_mut();
         let diag_end = (*engine).xaml_diag; (*engine).xaml_diag = null_mut();
         let site_end = (*engine).site; (*engine).site = null_mut();
-        // An outstanding dispatcher callback retains the engine until its own
-        // restoration completes. Do not free its targets on this worker.
         if !(*engine).nodes.is_null() {
             (*(*engine).nodes).clear();
         }
-        if is_current_gen {
+        if is_resident_explorer || ACTIVE_GENERATION.load(Ordering::Acquire) == (*engine).generation {
             (*engine).update_target_counts();
         }
         ReleaseSRWLockExclusive(&mut (*engine).lock);
@@ -3896,12 +4209,15 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
         if !diag_end.is_null() { com_release(diag_end); }
         if !site_end.is_null() { com_release(site_end); }
 
+        if !wake_event.is_null() { CloseHandle(wake_event); }
+        if owns_proc_mtx && !proc_mtx.is_null() {
+            ReleaseMutex(proc_mtx);
+        }
+        if !proc_mtx.is_null() { CloseHandle(proc_mtx); }
+        if !proc_stop.is_null() { CloseHandle(proc_stop); }
+
         if !host_proc.is_null() {
             CloseHandle(host_proc);
-        }
-
-        if is_current_gen {
-            (*engine).write_host_pid_and_state(0, TAP_STATE_NONE);
         }
 
         if co_hr >= 0 {
@@ -3911,7 +4227,20 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
         }
 
         TapEngine::release(engine);
-        if !module_pin.is_null() {
+
+        // Wait briefly for any in-flight UI callback/watcher/hook to drain before unloading.
+        // Never unmap the DLL if Explorer still holds an active COM callback or hook frame.
+        for _ in 0..50 {
+            if ACTIVE_CALLBACKS.load(Ordering::Acquire) == 0 && IN_HOOK_CALLS.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            Sleep(5);
+        }
+        let safe_to_unload = !module_pin.is_null()
+            && ACTIVE_CALLBACKS.load(Ordering::Acquire) == 0
+            && IN_HOOK_CALLS.load(Ordering::Acquire) == 0
+            && ACTIVE_OBJECTS.load(Ordering::Acquire) == 0;
+        if safe_to_unload {
             FreeLibraryAndExitThread(module_pin, 0);
         }
         0
@@ -3958,6 +4287,7 @@ impl DispatchCallback {
         if obj.is_null() { return null_mut(); }
         (*obj).vtbl = &DISPATCH_CALLBACK_VTBL;
         (*obj).ref_count = AtomicU32::new(1);
+        ACTIVE_CALLBACKS.fetch_add(1, Ordering::AcqRel);
         TapEngine::add_ref(engine);
         (*obj).engine = engine;
         com_add_ref(dispatcher);
@@ -3991,6 +4321,7 @@ unsafe extern "system" fn dc_release(this: *mut DispatchCallback) -> u32 {
         if !(*this).dispatcher.is_null() { com_release((*this).dispatcher); }
         if !(*this).engine.is_null() { TapEngine::release((*this).engine); }
         free_mem(this);
+        ACTIVE_CALLBACKS.fetch_sub(1, Ordering::AcqRel);
         return 0;
     }
     prev - 1
@@ -4050,6 +4381,8 @@ impl VisualTreeWatcher {
         if obj.is_null() { return null_mut(); }
         (*obj).vtbl = &WATCHER_VTBL;
         (*obj).ref_count = AtomicU32::new(1);
+        ACTIVE_CALLBACKS.fetch_add(1, Ordering::AcqRel);
+        if !engine.is_null() { TapEngine::add_ref(engine); }
         (*obj).engine = engine;
         obj
     }
@@ -4078,7 +4411,11 @@ unsafe extern "system" fn vtw_add_ref(this: *mut VisualTreeWatcher) -> u32 {
 unsafe extern "system" fn vtw_release(this: *mut VisualTreeWatcher) -> u32 {
     let prev = (*this).ref_count.fetch_sub(1, Ordering::AcqRel);
     if prev == 1 {
+        let eng = (*this).engine;
+        (*this).engine = null_mut();
+        if !eng.is_null() { TapEngine::release(eng); }
         free_mem(this);
+        ACTIVE_CALLBACKS.fetch_sub(1, Ordering::AcqRel);
         return 0;
     }
     prev - 1
@@ -4191,7 +4528,10 @@ unsafe extern "system" fn site_set_site(this: *mut TapSite, punk_site: *mut c_vo
     ReleaseSRWLockExclusive(&mut (*this).lock);
 
     if punk_site.is_null() {
-        if !old_engine.is_null() { TapEngine::release(old_engine); }
+        if !old_engine.is_null() {
+            (*old_engine).request_stop();
+            TapEngine::release(old_engine);
+        }
         if !old_site.is_null() { com_release(old_site); }
         return S_OK;
     }
@@ -4202,6 +4542,23 @@ unsafe extern "system" fn site_set_site(this: *mut TapSite, punk_site: *mut c_vo
     }
     if !old_site.is_null() {
         com_release(old_site);
+    }
+
+    // If a resident Explorer tap is already attached in this process, wake it instead of
+    // spawning a second engine or calling AdviseVisualTreeChange a second time.
+    let (detected_host, is_real_exp) = detect_process_host();
+    if detected_host == HOST_EXPLORER && is_real_exp {
+        let mut wake_name = [0u16; 64];
+        let existing_wake = OpenEventW(
+            EVENT_MODIFY_STATE,
+            0,
+            format_pid_object_name(b"Local\\TS.TapWake.", GetCurrentProcessId(), &mut wake_name),
+        );
+        if !existing_wake.is_null() {
+            SetEvent(existing_wake);
+            CloseHandle(existing_wake);
+            return S_OK;
+        }
     }
 
     let gen = ACTIVE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;

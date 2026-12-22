@@ -5,12 +5,13 @@ use std::ptr::null_mut;
 
 use crate::backdrop;
 use crate::win32::{
-    find_window, find_window_ex, get_window_class_name, get_window_pid, is_resizable_window,
-    is_taskbar_auto_hidden, is_taskbar_menu_open, is_window_arranged, is_window_cloaked,
-    monitor_handle_for_window, try_read_extended_style, visible_window_bounds, window_bounds,
-    EnumWindows, GetForegroundWindow, GetMonitorInfoW, GetTickCount64, GetWindow,
-    IsIconic, IsWindowVisible, IsZoomed, ScreenRect, SetWindowPos, SystemParametersInfoW, BOOL,
-    DWORD, HMONITOR, HWND, LPARAM, MONITORINFO, RECT,
+    find_window, find_window_ex, get_window_class_name, get_window_pid,
+    is_fullscreen_app_on_monitor, is_resizable_window, is_taskbar_auto_hidden,
+    is_taskbar_menu_open, is_window_arranged, is_window_cloaked, monitor_handle_for_window,
+    try_read_extended_style, visible_window_bounds, window_bounds, EnumWindows,
+    GetForegroundWindow, GetMonitorInfoW, GetTickCount64, GetWindow, IsIconic, IsWindowVisible,
+    IsZoomed, ScreenRect, SetWindowPos, SystemParametersInfoW, BOOL, DWORD, HMONITOR, HWND,
+    LPARAM, MONITORINFO, RECT,
 };
 
 mod snap_preview;
@@ -151,6 +152,11 @@ impl TaskbarOverlay {
                 }
             }
 
+            if is_fullscreen_app_on_monitor(fg, mon) {
+                // Never disturb DWM DirectFlip / fullscreen games or fullscreen video.
+                continue;
+            }
+
             let mut wanted_work = compute_expanded_work_area(info.rcMonitor, old_work, edge);
             if old_work != wanted_work {
                 if unsafe { SystemParametersInfoW(SPI_SETWORKAREA, 0, &mut wanted_work as *mut RECT as *mut c_void, 0) } == 0 {
@@ -169,7 +175,7 @@ impl TaskbarOverlay {
                     self.last_full_sweep_tick = now.max(1);
                 }
             }
-            ensure_taskbar_above_foreground(bar, mon, fg, clear_gdi_when_raised);
+            ensure_taskbar_above_foreground(bar, mon, fg, clear_gdi_when_raised && fg_changed);
         }
         dragging || drag_just_ended || fg_changed || any_work_changed
     }
@@ -538,9 +544,19 @@ fn ensure_taskbar_above_foreground(taskbar: HWND, mon: HMONITOR, fg: HWND, clear
         if cur.is_null() { break; }
         if cur == taskbar { return; }
     }
-    if is_taskbar_menu_open(taskbar) || is_shell_flyout_or_menu(fg, taskbar) { return; }
+    if is_taskbar_menu_open(taskbar) || is_shell_flyout_or_menu(fg, taskbar) || is_fullscreen_app_on_monitor(fg, mon) {
+        return;
+    }
     unsafe {
-        SetWindowPos(taskbar, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+        SetWindowPos(
+            taskbar,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS,
+        );
     }
     if clear_gdi {
         backdrop::refresh_owned_taskbar_surface(taskbar);

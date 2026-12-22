@@ -20,7 +20,7 @@ use crate::win32::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, CreateEventW,
     CreateFileMappingW, CreateRectRgn, CreateToolhelp32Snapshot, DeleteObject, EnumChildWindows,
     GetNamedSecurityInfoW, GetProcAddress, GetWindowRgn, LoadLibraryW, LocalFree, MapViewOfFile,
-    Process32FirstW, Process32NextW, SetEntriesInAclW, SetEvent, SetNamedSecurityInfoW,
+    OpenEventW, Process32FirstW, Process32NextW, SetEntriesInAclW, SetEvent, SetNamedSecurityInfoW,
     SetWindowRgn, UnmapViewOfFile, BOOL, DWORD, EXPLICIT_ACCESS_W, GUID, HANDLE, HRESULT, HWND,
     INVALID_HANDLE_VALUE, LPARAM, PROCESSENTRY32W, SECURITY_ATTRIBUTES, TRUSTEE_W,
 };
@@ -59,6 +59,30 @@ pub fn attach_retry_delay_ms(failures: u32, base_ms: u32, max_ms: u32) -> u32 {
     if failures == 0 { return base_ms.min(max_ms); }
     let shift = (failures - 1).min(10);
     base_ms.saturating_mul(1u32 << shift).min(max_ms)
+}
+
+/// Wakes an already-resident Explorer tap in `explorer_pid` via its per-PID kernel event
+/// (`Local\TS.TapWake.<pid>`), avoiding a second `InitializeXamlDiagnosticsEx` /
+/// `AdviseVisualTreeChange` call that triggers Windows 11 24H2's `GiveRootsToCallback` crash.
+pub fn try_wake_resident_explorer_tap(explorer_pid: u32) -> bool {
+    if explorer_pid == 0 { return false; }
+    let name = utf16(&format!(r"Local\TS.TapWake.{}", explorer_pid));
+    let ev = unsafe { OpenEventW(0x0002 /* EVENT_MODIFY_STATE */, 0, name.as_ptr()) };
+    if ev.is_null() { return false; }
+    unsafe {
+        SetEvent(ev);
+        CloseHandle(ev);
+    }
+    true
+}
+
+fn has_resident_explorer_tap(explorer_pid: u32) -> bool {
+    if explorer_pid == 0 { return false; }
+    let name = utf16(&format!(r"Local\TS.TapWake.{}", explorer_pid));
+    let ev = unsafe { OpenEventW(0x0002, 0, name.as_ptr()) };
+    if ev.is_null() { return false; }
+    unsafe { CloseHandle(ev); }
+    true
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -355,7 +379,7 @@ impl TaskbarBackdrop {
             self.shared.attach_completed_ms.store(0, Ordering::SeqCst);
             self.probed_alternate_endpoints = false;
             if explorer_pid != 0 && self.owns_shared_ipc() && self.shared.read_int(12) != explorer_pid as i32 {
-                for off in [12, 20, 24, 28, 56, 72, 76, 80, 84, 156] {
+                for off in [12, 20, 24, 28, 56, 64, 72, 76, 80, 84, 156] {
                     self.shared.write_int(off, 0);
                 }
             }
@@ -401,7 +425,9 @@ impl TaskbarBackdrop {
         let taskbar_ready = self.taskbar_tap_is_ready(explorer_pid);
         if enabled && transparency > 0 && taskbar_ready && self.recovery.is_ready() {
             self.taskbar_restore_pending = true;
-            if force_refresh || !self.native_taskbar_effects_active || (self.steady_tick % 3) == 0 {
+            // Re-verify native taskbar accent infrequently (every 30s) when already active
+            // to avoid unnecessary cross-process DWM/WCA calls.
+            if force_refresh || !self.native_taskbar_effects_active || (self.steady_tick % 15) == 0 {
                 self.native_taskbar_effects_active = self.apply_native_taskbar(force_refresh);
             }
         } else {
@@ -441,11 +467,13 @@ impl TaskbarBackdrop {
         let fills = self.shared.read_int(24);
         self.shared.tracked_fills.store(fills.max(0), Ordering::SeqCst);
 
-        let attached_to_current = tap_pid == explorer_pid as i32 && tap_state >= 2 && tap_state != 4;
+        let attached_to_current = tap_pid == explorer_pid as i32 && (1..=3).contains(&tap_state);
         if attached_to_current {
             let completed = self.shared.attach_completed_ms.load(Ordering::SeqCst);
-            if needs_taskbar_mod && fills == 0 && self.shared.read_int(76) == 0 && !self.probed_alternate_endpoints
-                && completed != 0 && now.wrapping_sub(completed) > 2000
+            if needs_taskbar_mod && tap_state == 2 && fills == 0 && self.shared.read_int(76) == 0
+                && !self.probed_alternate_endpoints
+                && !has_resident_explorer_tap(explorer_pid)
+                && completed != 0 && now.wrapping_sub(completed) > 3000
                 && self.shared.attach_in_flight.load(Ordering::SeqCst) == 0
             {
                 self.probed_alternate_endpoints = true;
@@ -656,7 +684,7 @@ impl TaskbarBackdrop {
             };
             if shared.disposed.load(Ordering::SeqCst) { return; }
             let start_ep = host.endpoint.load(Ordering::SeqCst).max(1);
-            let deep_scan = host.failures.load(Ordering::SeqCst) == 0 || start_ep > 256;
+            let deep_scan = host.failures.load(Ordering::SeqCst) == 0 || start_ep > 64;
             let (hr, ep) = run_out_of_process_attach(&shared, target_pid, &dll_path, start_ep, 0, deep_scan);
             if hr >= 0 && ep > 0 {
                 host.endpoint.store(ep, Ordering::SeqCst);
@@ -680,17 +708,23 @@ impl TaskbarBackdrop {
         let shared = Arc::clone(&self.shared);
         thread::spawn(move || {
             let _reset = DeferFlag(&shared.attach_in_flight);
-            let Some(dll_path) = shared.ensure_tap_dll_extracted() else {
-                let fails = shared.primary_failures.fetch_add(1, Ordering::SeqCst).saturating_add(1);
-                let delay = attach_retry_delay_ms(fails, 3000, 60_000);
-                shared.status.store(BackdropStatus::Unavailable as i32, Ordering::SeqCst);
-                shared.next_attach_ms.store(shared.elapsed_ms().wrapping_add(delay), Ordering::SeqCst);
-                return;
+            let (hr, attached_ep) = if try_wake_resident_explorer_tap(explorer_pid) {
+                // Resident tap already advised in explorer.exe: wake it instead of calling
+                // InitializeXamlDiagnosticsEx / AdviseVisualTreeChange a second time.
+                (0, 0)
+            } else {
+                let Some(dll_path) = shared.ensure_tap_dll_extracted() else {
+                    let fails = shared.primary_failures.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                    let delay = attach_retry_delay_ms(fails, 3000, 60_000);
+                    shared.status.store(BackdropStatus::Unavailable as i32, Ordering::SeqCst);
+                    shared.next_attach_ms.store(shared.elapsed_ms().wrapping_add(delay), Ordering::SeqCst);
+                    return;
+                };
+                let last_ep = shared.last_endpoint.load(Ordering::SeqCst).max(1);
+                let skip_idx = if skip_current_endpoint { last_ep } else { 0 };
+                let deep_scan = shared.primary_failures.load(Ordering::SeqCst) == 0 || last_ep > 64;
+                run_out_of_process_attach(&shared, explorer_pid, &dll_path, last_ep, skip_idx, deep_scan)
             };
-            let last_ep = shared.last_endpoint.load(Ordering::SeqCst).max(1);
-            let skip_idx = if skip_current_endpoint { last_ep } else { 0 };
-            let deep_scan = shared.primary_failures.load(Ordering::SeqCst) == 0 || last_ep > 256;
-            let (hr, attached_ep) = run_out_of_process_attach(&shared, explorer_pid, &dll_path, last_ep, skip_idx, deep_scan);
             if attached_ep > 0 {
                 shared.last_endpoint.store(attached_ep, Ordering::SeqCst);
             }
@@ -700,12 +734,13 @@ impl TaskbarBackdrop {
             if hr >= 0 {
                 shared.primary_failures.store(0, Ordering::SeqCst);
                 shared.attach_completed_ms.store(shared.elapsed_ms().max(1), Ordering::SeqCst);
-                for _ in 0..20 {
+                for _ in 0..35 {
                     if shared.disposed.load(Ordering::SeqCst) { break; }
+                    let tap_pid = shared.read_int(12);
                     let tap_state = shared.read_int(56);
                     let fills = shared.read_int(24);
                     shared.tracked_fills.store(fills.max(0), Ordering::SeqCst);
-                    if tap_state >= 2 && (fills > 0 || shared.read_int(32) == 0) {
+                    if tap_pid == explorer_pid as i32 && tap_state >= 2 && (fills > 0 || shared.read_int(32) == 0) {
                         shared.signal_event_handle(0);
                         let st = if shared.read_int(32) != 0 { BackdropStatus::Active } else { BackdropStatus::Inactive };
                         shared.status.store(st as i32, Ordering::SeqCst);
@@ -713,7 +748,7 @@ impl TaskbarBackdrop {
                         trim_process_memory();
                         return;
                     }
-                    thread::sleep(Duration::from_millis(40));
+                    thread::sleep(Duration::from_millis(50));
                 }
                 shared.signal_event_handle(0);
                 let final_state = shared.read_int(56);
@@ -1146,7 +1181,7 @@ fn attach_verified_tap(pid: u32, path: &str, start_idx: i32, skip_idx: i32, deep
     }
     if last_err != ERROR_NOT_FOUND_HR { return (last_err, 0); }
 
-    let max_scan = if deep_scan { 4000 } else { 256 };
+    let max_scan = if deep_scan { 128 } else { 64 };
     for i in 1..=max_scan {
         if i >= start && i <= start + 24 { continue; }
         let ep = utf16(&format!("VisualDiagConnection{}", i));

@@ -5,7 +5,7 @@
 <h1 align="center">Taskbar Studio</h1>
 
 <p align="center">
-  Customize color, transparency, and layout for the Windows 11 taskbar, File Explorer, Start menu, and Windows Settings.
+  Customize the Windows 11 taskbar, File Explorer, Start menu, and Windows Settings — and pause unused background apps and services in one click.
 </p>
 
 <p align="center">
@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/MAFiA303/taskbar-studio/releases/latest/download/Taskbar.Studio.exe"><b>Download <code>Taskbar.Studio.exe</code></b></a> · ~600 KB portable binary · No installer or admin rights required
+  <a href="https://github.com/MAFiA303/taskbar-studio/releases/latest/download/Taskbar.Studio.exe"><b>Download <code>Taskbar.Studio.exe</code></b></a> · ~690 KB portable binary · No installer or admin rights required
 </p>
 
 <table>
@@ -62,12 +62,13 @@
 ## Quick start
 
 - **General** sets the Windows dark accent and shared transparency. Applied custom colors enter the 6-swatch palette by replacing the least recently used unused swatch.
-- **Taskbar** controls compact mode, corner radius, extending windows under the taskbar, and auto-hide.
+- **Taskbar** controls compact mode, corner radius, extending windows under the taskbar (automatically yields to fullscreen games and video), and auto-hide.
 - **File Explorer**, **Start menu**, and **Settings** each support independent color and transparency overrides. Click any swatch to override right away, or click the **chain icon** to relink.
 - **Start menu** styles the background, pinned apps, and open folders independently.
+- **Processes** groups unused background apps and optional Windows services into **Safe** (pre-selected) and **Caution** tiers with OS-core protection, pausing and restoring them in one click (prompts UAC only when stopping or restoring services).
 - **Window split** (in General) lets you hold **Ctrl+Alt+Shift** and press **←** or **→** to place the active window into a custom-width column.
 
-Click the tray icon to open settings. Right-click for quick controls (**Auto-hide taskbar**, **Extend under taskbar**, **Exit**).
+Click the tray icon to open settings. Right-click for quick controls (**Auto-hide taskbar**, **Extend under taskbar**, **Pause background apps**, **Restore paused apps**, **Exit**).
 
 Taskbar Studio loads a small embedded native tap library into the Windows processes it styles. Explorer may restart if you run auto-hide repair.
 

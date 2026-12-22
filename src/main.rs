@@ -3,6 +3,7 @@
 mod autohide;
 mod backdrop;
 mod background;
+mod cleaner;
 mod compact;
 mod controller;
 mod d2d;
@@ -22,6 +23,8 @@ fn main() {
         backdrop::run_attach_cli(&args[1..])
     } else if args.len() > 1 && args[1] == recovery::ARGUMENT {
         recovery::BackdropRecovery::run(&args[1..])
+    } else if args.len() > 1 && args[1] == cleaner::SERVICE_OP_ARG {
+        cleaner::run_service_op_cli(&args[1..])
     } else if args.iter().any(|a| a == "--settings") {
         studio_ui::run_settings()
     } else {
@@ -97,14 +100,20 @@ mod tests {
 
     #[test]
     fn tray_menu_compact_black_layout_and_hit_test() {
-        let items = build_tray_menu_items(false, true, true, true);
-        assert_eq!(items.len(), 4);
+        let items = build_tray_menu_items(false, true, true, true, false);
+        assert_eq!(items.len(), 6);
         assert_eq!(items[0].text, "Auto-hide taskbar");
         assert!(!items[0].checked);
         assert_eq!(items[1].text, "Extend under taskbar");
         assert!(items[1].checked);
         assert!(items[2].is_separator);
-        assert_eq!(items[3].text, "Exit");
+        assert_eq!(items[3].text, "Pause background apps");
+        assert!(items[4].is_separator);
+        assert_eq!(items[5].text, "Exit");
+
+        let with_restore = build_tray_menu_items(false, true, true, true, true);
+        assert_eq!(with_restore.len(), 7);
+        assert_eq!(with_restore[4].text, "Restore paused apps");
 
         let layout = tray_menu::measure_for_test(&items, 144);
         assert!(layout.width >= 250 && layout.height > 0);
@@ -119,7 +128,7 @@ mod tests {
         let (x, y) = TrayMenuLayout::anchor_rect(1910, 1060, layout.width, layout.height, 0, 0, 1920, 1080, 6);
         assert!(x >= 6 && x + layout.width <= 1914 && y >= 6 && y + layout.height <= 1054);
 
-        let (pixels, w, h) = tray_menu::render_preview_bgra(&items, 144, 1);
+        let (pixels, w, h) = tray_menu::render_preview_bgra(&with_restore, 144, 3);
         let sample = ((2 * w + 2) * 4) as usize;
         assert_eq!((pixels[sample], pixels[sample + 1], pixels[sample + 2]), (0x0D, 0x0A, 0x0B));
 
@@ -449,7 +458,155 @@ mod tests {
         let _ = render_offscreen_bgra(&mut st, 816, 824);
         assert!(!st.is_hit_enabled(HitId::Slider(SliderId::GeneralTrans)));
 
+        // Verify 6th tab (Processes) renders cleanly with running Safe, Caution, and Paused rows!
+        use crate::cleaner::{AppTarget, SafetyTier};
+        st.tab = 5;
+        st.cleaner_loaded = true;
+        st.cleaner_status = "Ready — 5 background suites selected.".into();
+        st.cleaner_targets = vec![
+            AppTarget {
+                id: "google_play_games".into(), name: "Google Play Games".into(),
+                hint: "Emulator service".into(), safety: SafetyTier::Safe, selected: true,
+                running_services: vec!["GooglePlayGamesServices".into()], paused_services: vec![],
+                running_pids: vec![], memory_mb: 54, proc_count: 1,
+            },
+            AppTarget {
+                id: "razer".into(), name: "Razer".into(),
+                hint: "RGB & macros pause".into(), safety: SafetyTier::Safe, selected: true,
+                running_services: vec!["Razer1".into(), "Razer2".into(), "Razer3".into(), "Razer4".into()],
+                paused_services: vec![], running_pids: vec![], memory_mb: 51, proc_count: 4,
+            },
+            AppTarget {
+                id: "xbox".into(), name: "Xbox & Gaming".into(),
+                hint: "Xbox / Game Pass".into(), safety: SafetyTier::Safe, selected: true,
+                running_services: vec!["XboxService".into(), "GamingServices".into()],
+                paused_services: vec![], running_pids: vec![101], memory_mb: 24, proc_count: 3,
+            },
+            AppTarget {
+                id: "spotify".into(), name: "Spotify".into(),
+                hint: "Tray & GameBar".into(), safety: SafetyTier::Safe, selected: true,
+                running_services: vec![], paused_services: vec![], running_pids: vec![201, 202],
+                memory_mb: 12, proc_count: 2,
+            },
+            AppTarget {
+                id: "tailscale".into(), name: "Tailscale".into(),
+                hint: "Disconnects VPN".into(), safety: SafetyTier::Caution, selected: false,
+                running_services: vec!["Tailscale".into()], paused_services: vec![],
+                running_pids: vec![], memory_mb: 18, proc_count: 1,
+            },
+            AppTarget {
+                id: "pace".into(), name: "PACE / iLok".into(),
+                hint: "Audio licenses".into(), safety: SafetyTier::Caution, selected: false,
+                running_services: vec!["PaceLicenseDServices".into()], paused_services: vec![],
+                running_pids: vec![], memory_mb: 8, proc_count: 1,
+            },
+            AppTarget {
+                id: "claude".into(), name: "Claude".into(),
+                hint: "Cowork VM / tray".into(), safety: SafetyTier::Safe, selected: true,
+                running_services: vec![], paused_services: vec!["CoworkVMService".into()],
+                running_pids: vec![], memory_mb: 0, proc_count: 0,
+            },
+        ];
+        let proc_pixels = render_offscreen_bgra(&mut st, 816, 824).unwrap();
+        assert!(st.find_hit(HitId::Tab(5)).is_some());
+        assert!(st.is_hit_enabled(HitId::CleanerPauseBtn));
+        assert!(st.is_hit_enabled(HitId::CleanerRestoreBtn));
+        assert!(st.is_hit_enabled(HitId::CleanerToggle(0)));
+        assert!(!st.is_hit_enabled(HitId::CleanerToggle(6)), "Paused-only row checkbox must be disabled.");
+        if let Some(ref dir) = preview_dir {
+            let _ = write_bgra_png(&dir.join("rust-ui-tab-5-processes.png"), &proc_pixels, 816, 824);
+        }
+
         let _ = ALL_SURFACES;
+    }
+
+    #[test]
+    fn cleaner_protects_os_core_and_classifies_suites() {
+        use crate::cleaner::{
+            expand_process_tree, is_protected_process, is_protected_service, match_suite_rule,
+            parse_paused_services, serialize_paused_services, service_restore_access_masks,
+            service_stop_access_masks, PausedServiceRecord, SafetyTier,
+        };
+        for proc_name in [
+            "dwm.exe", "explorer.exe", "lsass.exe", "svchost.exe", "Taskbar Studio.exe",
+            "MsMpEng.exe", "audiodg.exe", "TabTip.exe", "GHelper.exe", "ShellHost.exe",
+            "SearchHost.exe",
+        ] {
+            assert!(is_protected_process(proc_name), "Must protect {}", proc_name);
+        }
+        // Packaged services (WIN32_PACKAGED_PROCESS like CoworkVMService & GamingServices) deny
+        // SERVICE_CHANGE_CONFIG (0x0002) even to Admins; fallback masks must omit it.
+        let (stop_full, stop_fallback) = service_stop_access_masks();
+        assert_ne!(stop_full & 0x0002, 0);
+        assert_eq!(stop_fallback & 0x0002, 0);
+        assert_ne!(stop_fallback & 0x0020, 0); // SERVICE_STOP
+        let (rest_full, rest_fallback) = service_restore_access_masks();
+        assert_ne!(rest_full & 0x0002, 0);
+        assert_eq!(rest_fallback & 0x0002, 0);
+        assert_ne!(rest_fallback & 0x0010, 0); // SERVICE_START
+        assert!(is_protected_service("WinDefend", r"C:\ProgramData\Microsoft\Windows Defender\MsMpEng.exe"));
+        assert!(is_protected_service("MDCoreSvc", r#""C:\ProgramData\Microsoft\Windows Defender\Platform\4.18\MpDefenderCoreService.exe""#));
+        assert!(is_protected_service("LSM", ""));
+        assert!(is_protected_service("NvContainerLocalSystem", r"C:\Program Files\NVIDIA Corporation\NvContainer\nvcontainer.exe"));
+        assert!(is_protected_service("AsusPTPService", r"C:\Windows\System32\DriverStore\AsusPTP.exe"));
+        assert!(is_protected_service("RandomWinSvc", r"C:\Windows\System32\svchost.exe -k netsvcs"));
+
+        // Optional game-mode targets must NOT be blocked and must classify into the right SafetyTier
+        assert!(!is_protected_service("WSLService", r"C:\Program Files\WSL\wslservice.exe"));
+        assert!(!is_protected_service("WSearch", r"C:\Windows\System32\SearchIndexer.exe"));
+        assert!(!is_protected_process("NeuralDSP_Quad_CortexCpl.exe"));
+        assert!(!is_protected_process("SearchIndexer.exe"));
+        assert!(!is_protected_service("XboxService", r"C:\Windows\System32\XboxService.exe"));
+        assert!(!is_protected_service("Razer Game Manager Service 3", r"C:\Program Files (x86)\Razer\Razer Services\GMS3\GameManagerService3.exe"));
+        assert!(!is_protected_service("CoworkVMService", r"C:\Program Files\Claude\CoworkVMService.exe"));
+        assert!(!is_protected_service("CodexSandboxService.OpenAI.Codex", r"C:\Program Files\OpenAI\Codex.exe"));
+        assert!(!is_protected_service("Tailscale", r"C:\Program Files\Tailscale\tailscaled.exe"));
+        assert!(!is_protected_service("PaceLicenseDServices", r"C:\Program Files (x86)\Common Files\PACE\LicenseServices\LDSvc.exe"));
+
+        assert_eq!(match_suite_rule("Razer Chroma SDK Server").unwrap().safety, SafetyTier::Safe);
+        assert_eq!(match_suite_rule("GooglePlayGamesServices-26.12.188.0").unwrap().safety, SafetyTier::Safe);
+        assert_eq!(match_suite_rule("CoworkVMService").unwrap().safety, SafetyTier::Safe);
+        assert_eq!(match_suite_rule("CodexSandboxService.OpenAI.Codex").unwrap().safety, SafetyTier::Safe);
+        assert_eq!(match_suite_rule("WSLService").unwrap().safety, SafetyTier::Safe);
+        assert_eq!(match_suite_rule("WSearch").unwrap().safety, SafetyTier::Safe);
+        assert_eq!(match_suite_rule("SearchIndexer.exe").unwrap().safety, SafetyTier::Safe);
+        assert_eq!(match_suite_rule("Tailscale").unwrap().safety, SafetyTier::Caution);
+        assert_eq!(match_suite_rule("PaceLicenseDServices").unwrap().safety, SafetyTier::Caution);
+        assert_eq!(match_suite_rule("NeuralDSP_Quad_CortexCpl.exe").unwrap().safety, SafetyTier::Caution);
+
+        // Process-tree expansion must capture nested WebView2 children + grandchildren
+        let tree = expand_process_tree(&[100], &[(200, 100), (300, 200), (400, 200), (999, 888)]);
+        assert_eq!(tree, vec![100, 200, 300, 400]);
+
+        let sample = vec![
+            PausedServiceRecord { name: "Tailscale".into(), orig_start_type: 2, display_name: "Tailscale".into() },
+            PausedServiceRecord { name: "Razer Game Manager Service 3".into(), orig_start_type: 2, display_name: "Razer Game Manager".into() },
+        ];
+        let encoded = serialize_paused_services(&sample);
+        let decoded = parse_paused_services(&encoded);
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].name, "Tailscale");
+        assert_eq!(decoded[0].orig_start_type, 2);
+        assert_eq!(decoded[1].name, "Razer Game Manager Service 3");
+    }
+
+    #[test]
+    fn cleaner_live_scan_never_includes_os_core() {
+        use crate::cleaner::{is_protected_process, scan_targets};
+        let targets = scan_targets();
+        for t in &targets {
+            assert!(!is_protected_process(&t.name), "Live scan must never return protected process {}", t.name);
+            for s in &t.running_services {
+                assert!(
+                    !s.eq_ignore_ascii_case("WinDefend")
+                        && !s.eq_ignore_ascii_case("MDCoreSvc")
+                        && !s.eq_ignore_ascii_case("LSM")
+                        && !s.eq_ignore_ascii_case("RpcSs"),
+                    "Live scan must never return protected service {}",
+                    s
+                );
+            }
+        }
     }
 
     #[test]
@@ -484,5 +641,37 @@ mod tests {
         assert_eq!(attach_retry_delay_ms(5, 3000, 60_000), 48_000);
         assert_eq!(attach_retry_delay_ms(6, 3000, 60_000), 60_000);
         assert_eq!(attach_retry_delay_ms(50, 3000, 60_000), 60_000);
+    }
+
+    #[test]
+    fn fullscreen_detection_distinguishes_games_from_maximized_apps() {
+        use crate::win32::{is_window_covering_monitor, RECT};
+        let mon = RECT { left: 0, top: 0, right: 2560, bottom: 1600 };
+        let full = RECT { left: 0, top: 0, right: 2560, bottom: 1600 };
+        let oversize = RECT { left: -8, top: -8, right: 2568, bottom: 1608 };
+        let partial = RECT { left: 0, top: 0, right: 1280, bottom: 1600 };
+        // Borderless fullscreen game or F11 video (not zoomed, covers monitor) -> true
+        assert!(is_window_covering_monitor(full, mon, false));
+        assert!(is_window_covering_monitor(oversize, mon, false));
+        // Maximized desktop app (IsZoomed == true) -> false so it extends behind transparent taskbar
+        assert!(!is_window_covering_monitor(full, mon, true));
+        assert!(!is_window_covering_monitor(oversize, mon, true));
+        // Normal half-screen or windowed app -> false
+        assert!(!is_window_covering_monitor(partial, mon, false));
+    }
+
+    #[test]
+    fn resident_explorer_wake_signals_existing_event() {
+        use crate::backdrop::try_wake_resident_explorer_tap;
+        use crate::win32::{utf16, CloseHandle, CreateEventW, WaitForSingleObject};
+        let fake_pid = 0x7FFF_1234u32;
+        assert!(!try_wake_resident_explorer_tap(fake_pid));
+        let ev_name = utf16(&format!(r"Local\TS.TapWake.{}", fake_pid));
+        let ev = unsafe { CreateEventW(std::ptr::null(), 0, 0, ev_name.as_ptr()) };
+        assert!(!ev.is_null());
+        assert!(try_wake_resident_explorer_tap(fake_pid));
+        let wait = unsafe { WaitForSingleObject(ev, 0) };
+        unsafe { CloseHandle(ev); }
+        assert_eq!(wait, 0, "try_wake_resident_explorer_tap must signal Local\\TS.TapWake.<pid>");
     }
 }

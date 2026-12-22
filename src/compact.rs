@@ -574,6 +574,7 @@ struct MeasureState {
     pending_request: Option<(i32, usize, u32)>, // (gen, host_hwnd, done_msg)
     result: Option<(i32, TaskbarLayout)>,
     shutdown: bool,
+    exited: bool,
 }
 
 /// Persistent single sleeping worker thread for UI Automation taskbar measurements.
@@ -620,6 +621,11 @@ impl CompactMeasurer {
                         }
                     }
                 }
+                let (lock, cv) = &*shared;
+                if let Ok(mut st) = lock.lock() {
+                    st.exited = true;
+                    cv.notify_all();
+                }
             }));
         }
         let (lock, cv) = &*self.shared;
@@ -636,12 +642,28 @@ impl CompactMeasurer {
     pub fn shutdown(&mut self) {
         if let Some(handle) = self.worker.take() {
             let (lock, cv) = &*self.shared;
-            if let Ok(mut st) = lock.lock() {
+            let exited_in_time = if let Ok(mut st) = lock.lock() {
                 st.shutdown = true;
                 st.pending_request = None;
                 cv.notify_one();
+                // Wait briefly for clean COM teardown, but never freeze the main tray thread
+                // if explorer.exe is hung mid-UIA call during shutdown or Explorer restart.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(350);
+                while !st.exited {
+                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() { break; }
+                    match cv.wait_timeout(st, rem) {
+                        Ok((guard, _)) => st = guard,
+                        Err(e) => { st = e.into_inner().0; break; }
+                    }
+                }
+                st.exited
+            } else {
+                false
+            };
+            if exited_in_time {
+                let _ = handle.join();
             }
-            let _ = handle.join();
             // Discard a result posted before shutdown and start the next
             // session with a fresh queue after a repair or Explorer restart.
             self.shared = Arc::default();

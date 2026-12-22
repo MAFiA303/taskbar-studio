@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
+use std::sync::{Arc, Mutex};
 
 use crate::autohide::RepairResult;
 use crate::backdrop::BackdropStatus;
@@ -9,6 +10,7 @@ use crate::background::{
     post_command, read_state, read_state64, EXPLORER_HIGH_CONTRAST, PREVIEW_COLOR_MSG,
     SETTINGS_TITLE, SHELL_REPAIRING, SHELL_SAVE_FAILED,
 };
+use crate::cleaner::{self, AppTarget, CleanResult, SafetyTier};
 use crate::d2d::{AlignH, ColorF, D2dContext, RectF};
 use crate::palette::{
     follows_start, slot_from_surface, surface_title, StudioCommand, SurfaceColors, SwatchPalette,
@@ -33,6 +35,7 @@ use crate::win32::{
 const SETTINGS_CLASS: &str = "TaskbarStudio.SettingsWnd";
 const POLL_TIMER_ID: usize = 1;
 const SLIDER_FLUSH_TIMER_ID: usize = 2;
+const WM_CLEANER_DONE: u32 = 0x8009;
 
 // Palette matching Studio.xaml exactly
 const C_BG: ColorF = ColorF::rgb(0x0B0A0D);
@@ -102,6 +105,12 @@ pub enum HitId {
     PopupHexBox,
     PopupApplyBtn,
     PopupCloseBtn,
+    CleanerToggle(usize),
+    CleanerPauseBtn,
+    CleanerRestoreBtn,
+    CleanerRefreshBtn,
+    CleanerSelectSafeBtn,
+    CleanerClearBtn,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -196,6 +205,13 @@ pub struct StudioState {
     pub icon_rect: RectF,
     theme_store: ThemeStore,
     live_ipc: bool,
+
+    pub cleaner_targets: Vec<AppTarget>,
+    pub cleaner_loaded: bool,
+    pub cleaner_busy: bool,
+    pub cleaner_status: String,
+    pub cleaner_status_error: bool,
+    pending_cleaner_result: Arc<Mutex<Option<(Vec<AppTarget>, Option<CleanResult>)>>>,
 }
 
 impl StudioState {
@@ -266,6 +282,12 @@ impl StudioState {
             icon_rect: RectF::default(),
             theme_store: ThemeStore::default_store(),
             live_ipc,
+            cleaner_targets: Vec::new(),
+            cleaner_loaded: false,
+            cleaner_busy: false,
+            cleaner_status: String::new(),
+            cleaner_status_error: false,
+            pending_cleaner_result: Arc::new(Mutex::new(None)),
         };
         if live_ipc {
             st.read_theme();
@@ -640,11 +662,13 @@ impl StudioState {
         d2d.push_clip(RectF::new(0.0, body_top, w, body_h));
         let mut y = body_top - self.scroll_y;
 
-        // --- Preview Card ---
-        y = self.paint_preview_card(d2d, pad, y, cw);
-        y += 12.0;
+        // --- Preview Card (hidden on Processes tab so the process list gets full room) ---
+        if self.tab != 5 {
+            y = self.paint_preview_card(d2d, pad, y, cw);
+            y += 12.0;
+        }
 
-        // --- 5-Tab Bar ---
+        // --- 6-Tab Bar ---
         y = self.paint_tabs(d2d, pad, y, cw);
         y += 12.0;
 
@@ -654,7 +678,8 @@ impl StudioState {
             1 => self.paint_taskbar_tab(d2d, pad, y, cw, editing),
             2 => self.paint_explorer_tab(d2d, pad, y, cw, editing),
             3 => self.paint_start_tab(d2d, pad, y, cw, editing),
-            _ => self.paint_settings_tab(d2d, pad, y, cw, editing),
+            4 => self.paint_settings_tab(d2d, pad, y, cw, editing),
+            _ => self.paint_processes_tab(d2d, pad, y, cw),
         };
 
         let content_total = (y + self.scroll_y) - body_top + 8.0;
@@ -845,7 +870,7 @@ impl StudioState {
 
     fn paint_tabs(&mut self, d2d: &mut D2dContext, x: f32, y: f32, cw: f32) -> f32 {
         let th = 48.0f32;
-        let tw = cw / 5.0;
+        let tw = cw / 6.0;
         d2d.fill_rect(RectF::new(x, y + th - 1.0, cw, 1.0), C_LINE);
 
         let start_pinned_custom = (self.linked_trans & SURFACE_START_PINNED) == 0 && self.start_pinned_trans != 0;
@@ -855,35 +880,46 @@ impl StudioState {
             && (self.linked_colors & (SURFACE_START | SURFACE_START_PINNED | SURFACE_START_FOLDERS))
                 == (SURFACE_START | SURFACE_START_PINNED | SURFACE_START_FOLDERS);
 
-        let tabs: [(&str, i32, Option<bool>, String); 5] = [
-            ("General", self.surface_colors[0], None, format!("{}%", self.general_trans)),
+        let proc_sub = if self.cleaner_loaded {
+            let sel_mb: u32 = self.cleaner_targets.iter().filter(|t| t.selected && t.is_running()).map(|t| t.memory_mb).sum();
+            let paused_n: usize = self.cleaner_targets.iter().map(|t| t.paused_services.len()).sum();
+            if sel_mb > 0 { format!("{} MB", sel_mb) }
+            else if paused_n > 0 { format!("{} paused", paused_n) }
+            else { "Clean".into() }
+        } else {
+            "Cleaner".into()
+        };
+
+        let tabs: [(&str, Option<i32>, Option<bool>, String); 6] = [
+            ("General", Some(self.surface_colors[0]), None, format!("{}%", self.general_trans)),
             (
                 "Taskbar",
-                self.surface_colors[1],
+                Some(self.surface_colors[1]),
                 Some((self.linked_trans & SURFACE_TASKBAR) != 0 && (self.linked_colors & SURFACE_TASKBAR) != 0),
                 format!("{}%", self.taskbar_trans),
             ),
             (
                 "File Explorer",
-                self.surface_colors[2],
+                Some(self.surface_colors[2]),
                 Some((self.linked_trans & SURFACE_EXPLORER) != 0 && (self.linked_colors & SURFACE_EXPLORER) != 0),
                 if self.theme_explorer { format!("{}%", self.explorer_trans) } else { "Off".into() },
             ),
             (
                 "Start menu",
-                self.surface_colors[3],
+                Some(self.surface_colors[3]),
                 Some(start_all_linked),
                 if self.theme_start { format!("{}%", self.start_trans) } else { "Off".into() },
             ),
             (
                 "Settings",
-                self.surface_colors[6],
+                Some(self.surface_colors[6]),
                 Some((self.linked_trans & SURFACE_SETTINGS) != 0 && (self.linked_colors & SURFACE_SETTINGS) != 0),
                 if self.theme_settings { format!("{}%", self.settings_trans) } else { "Off".into() },
             ),
+            ("Processes", None, None, proc_sub),
         ];
 
-        for (i, (label, rgb, link_state, sub)) in tabs.iter().enumerate() {
+        for (i, (label, rgb_opt, link_state, sub)) in tabs.iter().enumerate() {
             let tr = RectF::new(x + i as f32 * tw, y, tw, th);
             let selected = self.tab == i;
             let hovered = self.hovered == Some(HitId::Tab(i));
@@ -894,7 +930,7 @@ impl StudioState {
                 d2d.fill_rounded_rect(RectF::new(tr.left, tr.top, tr.width(), tr.height() - 1.0), 8.0, C_TAB_HOVER);
             }
             let title_col = if selected || hovered { C_INK } else { ColorF::rgb(0xB1ABB9) };
-            d2d.draw_text(label, RectF::new(tr.left, tr.top + 4.0, tr.width(), 20.0), 14.5, selected, false, AlignH::Center, true, false, title_col);
+            d2d.draw_text(label, RectF::new(tr.left, tr.top + 4.0, tr.width(), 20.0), 13.5, selected, false, AlignH::Center, true, false, title_col);
 
             let sub_col = match link_state {
                 Some(false) => C_CUSTOM,
@@ -902,18 +938,22 @@ impl StudioState {
             };
             let cx = tr.left + tr.width() * 0.5;
             let sub_y = tr.top + 26.0;
-            let has_chain = link_state.is_some();
-            let group_w = 13.0 + if has_chain { 18.0 } else { 0.0 } + (sub.len() as f32 * 7.2);
-            let mut gx = cx - group_w * 0.5;
-            let dot = RectF::new(gx, sub_y + 4.0, 9.0, 9.0);
-            d2d.fill_rounded_rect(dot, 2.5, ColorF::rgb(*rgb as u32));
-            d2d.stroke_rounded_rect(dot, 2.5, 1.0, ColorF::argb(0x55FFFFFF));
-            gx += 13.0;
-            if let Some(linked) = link_state {
-                d2d.draw_chain_icon(gx + 6.5, sub_y + 8.5, 13.0, *linked, 1.4, sub_col);
-                gx += 18.0;
+            if let Some(rgb) = rgb_opt {
+                let has_chain = link_state.is_some();
+                let group_w = 13.0 + if has_chain { 18.0 } else { 0.0 } + (sub.len() as f32 * 7.2);
+                let mut gx = cx - group_w * 0.5;
+                let dot = RectF::new(gx, sub_y + 4.0, 9.0, 9.0);
+                d2d.fill_rounded_rect(dot, 2.5, ColorF::rgb(*rgb as u32));
+                d2d.stroke_rounded_rect(dot, 2.5, 1.0, ColorF::argb(0x55FFFFFF));
+                gx += 13.0;
+                if let Some(linked) = link_state {
+                    d2d.draw_chain_icon(gx + 6.5, sub_y + 8.5, 13.0, *linked, 1.4, sub_col);
+                    gx += 18.0;
+                }
+                d2d.draw_text(sub, RectF::new(gx, sub_y, 50.0, 17.0), 12.0, false, false, AlignH::Left, true, false, sub_col);
+            } else {
+                d2d.draw_text(sub, RectF::new(tr.left, sub_y, tr.width(), 17.0), 12.0, false, false, AlignH::Center, true, false, sub_col);
             }
-            d2d.draw_text(sub, RectF::new(gx, sub_y, 50.0, 17.0), 12.0, false, false, AlignH::Left, true, false, sub_col);
             self.hits.push(HitRegion { id: HitId::Tab(i), rect: tr, enabled: true, min: 0, max: 0 });
         }
         y + th
@@ -1155,6 +1195,234 @@ impl StudioState {
             RectF::new(ix, cy, iw, 22.0), 13.0, false, false, AlignH::Left, true, true, C_MUTED,
         );
         card.bottom
+    }
+
+    fn paint_processes_tab(&mut self, d2d: &mut D2dContext, x: f32, y: f32, cw: f32) -> f32 {
+        let row_h = 42.0f32;
+        let list_count = self.cleaner_targets.len();
+        let has_status = !self.cleaner_status.is_empty();
+        let list_h = if list_count == 0 { 52.0 } else { list_count as f32 * row_h };
+        let h = 132.0 + if has_status { 26.0 } else { 0.0 } + list_h + 14.0;
+
+        let card = RectF::new(x, y, cw, h);
+        d2d.fill_rounded_rect(card, 14.0, C_CARD);
+        d2d.stroke_rounded_rect(card, 14.0, 1.0, C_CARD_LINE);
+
+        let ix = x + 18.0;
+        let iw = cw - 36.0;
+        let mut cy = y + 16.0;
+
+        d2d.draw_text("Background apps & services", RectF::new(ix, cy, 340.0, 24.0), 18.0, true, false, AlignH::Left, true, false, C_INK);
+        cy += 26.0;
+        d2d.draw_text(
+            "Pause unused tray apps and auto-restarting Windows Services without touching open windows. Services prompt admin once and can be restored anytime.",
+            RectF::new(ix, cy, iw, 34.0), 13.0, false, false, AlignH::Left, false, true, C_MUTED,
+        );
+        cy += 42.0;
+
+        // Action bar
+        let sel_running_count = self.cleaner_targets.iter().filter(|t| t.selected && t.is_running()).count();
+        let sel_running_mb: u32 = self.cleaner_targets.iter().filter(|t| t.selected && t.is_running()).map(|t| t.memory_mb).sum();
+        let paused_count: usize = self.cleaner_targets.iter().map(|t| t.paused_services.len()).sum();
+
+        let pause_label = if self.cleaner_busy {
+            "Working\u{2026}".to_string()
+        } else if sel_running_mb > 0 {
+            format!("Pause selected (~{} MB)", sel_running_mb)
+        } else {
+            "Pause selected".to_string()
+        };
+        let gap = if iw < 640.0 { 6.0 } else { 10.0 };
+        let pause_w = if iw < 640.0 { 184.0 } else { 202.0 };
+        let restore_w = if iw < 640.0 { 142.0 } else { 154.0 };
+        let refresh_w = if iw < 640.0 { 74.0 } else { 84.0 };
+        let safe_w = if iw < 640.0 { 78.0 } else { 86.0 };
+        let clear_w = if iw < 640.0 { 56.0 } else { 64.0 };
+
+        let pause_rc = RectF::new(ix, cy, pause_w, 32.0);
+        self.draw_button(d2d, pause_rc, &pause_label, true, !self.cleaner_busy && sel_running_count > 0, HitId::CleanerPauseBtn);
+
+        let restore_label = if paused_count > 0 {
+            format!("Restore paused ({})", paused_count)
+        } else {
+            "Restore paused".to_string()
+        };
+        let restore_rc = RectF::new(pause_rc.right + gap, cy, restore_w, 32.0);
+        self.draw_button(d2d, restore_rc, &restore_label, false, !self.cleaner_busy && paused_count > 0, HitId::CleanerRestoreBtn);
+
+        let refresh_rc = RectF::new(restore_rc.right + gap, cy, refresh_w, 32.0);
+        self.draw_button(d2d, refresh_rc, "Refresh", false, !self.cleaner_busy, HitId::CleanerRefreshBtn);
+
+        let clear_rc = RectF::new(ix + iw - clear_w, cy, clear_w, 32.0);
+        let safe_rc = RectF::new(clear_rc.left - gap - safe_w, cy, safe_w, 32.0);
+        self.draw_button(d2d, safe_rc, "Safe only", false, !self.cleaner_busy && list_count > 0, HitId::CleanerSelectSafeBtn);
+        self.draw_button(d2d, clear_rc, "Clear", false, !self.cleaner_busy && list_count > 0, HitId::CleanerClearBtn);
+        cy += 42.0;
+
+        if has_status {
+            let status_txt = self.cleaner_status.clone();
+            d2d.draw_text(
+                &status_txt,
+                RectF::new(ix, cy, iw, 20.0),
+                13.0, false, false, AlignH::Left, true, false,
+                if self.cleaner_status_error { C_ERROR } else { ColorF::rgb(0x83D6AB) },
+            );
+            cy += 26.0;
+        }
+
+        d2d.fill_rect(RectF::new(ix, cy, iw, 1.0), C_DIVIDER);
+        cy += 8.0;
+
+        if list_count == 0 {
+            let msg = if self.cleaner_busy {
+                "Scanning background apps and services\u{2026}"
+            } else {
+                "No unused background apps or optional Windows Services detected."
+            };
+            d2d.draw_text(msg, RectF::new(ix, cy + 8.0, iw, 28.0), 13.5, false, false, AlignH::Center, true, false, C_MUTED);
+        } else {
+            // Snapshot immutable view so we can push hit regions cleanly
+            let rows: Vec<(String, String, SafetyTier, bool, bool, bool, u32)> = self
+                .cleaner_targets
+                .iter()
+                .map(|t| (t.name.clone(), t.status_badge(), t.safety, t.selected, t.is_paused_only(), !t.running_services.is_empty(), t.memory_mb))
+                .collect();
+
+            for (idx, (name, badge, safety, selected, paused_only, has_running_svc, mem_mb)) in rows.into_iter().enumerate() {
+                let rr = RectF::new(ix - 4.0, cy, iw + 8.0, row_h - 4.0);
+                let hit_id = HitId::CleanerToggle(idx);
+                let hov = !self.cleaner_busy && self.hovered == Some(hit_id);
+                if hov {
+                    d2d.fill_rounded_rect(rr, 7.0, C_TAB_HOVER);
+                }
+
+                // Checkbox
+                let box_rc = RectF::new(ix + 4.0, cy + 9.0, 20.0, 20.0);
+                let cb_enabled = !self.cleaner_busy && !paused_only;
+                let alpha = if cb_enabled { 1.0 } else { 0.4 };
+                if selected && !paused_only {
+                    let mut bg = C_FOCUS; bg.a *= alpha;
+                    d2d.fill_rounded_rect(box_rc, 5.0, bg);
+                    d2d.draw_checkmark(box_rc.left + 3.5, box_rc.top + 3.5, 13.0, 13.0, 2.0, ColorF::rgb(0xFFFFFF));
+                } else {
+                    let mut bg = C_FIELD; bg.a *= alpha;
+                    let mut bd = if hov { C_FOCUS } else { C_LINE }; bd.a *= alpha;
+                    d2d.fill_rounded_rect(box_rc, 5.0, bg);
+                    d2d.stroke_rounded_rect(box_rc, 5.0, 1.0, bd);
+                }
+
+                let ram_w = 82.0f32;
+                let pill_w = (iw * 0.36).clamp(176.0, 270.0);
+                let pill_x = ix + iw - ram_w - pill_w - 12.0;
+                let name_x = box_rc.right + 12.0;
+                let name_w = (pill_x - name_x - 10.0).max(110.0);
+
+                // Name
+                let name_col = if paused_only { C_MUTED } else { C_INK };
+                d2d.draw_text(&name, RectF::new(name_x, cy + 4.0, name_w, 30.0), 14.0, !paused_only, false, AlignH::Left, true, false, name_col);
+
+                // Status / Safety badge pill
+                let (pill_bg, pill_bd, pill_fg) = if paused_only {
+                    (ColorF::rgb(0x16261F), ColorF::rgb(0x2F5E48), ColorF::rgb(0x83D6AB))
+                } else if safety == SafetyTier::Safe {
+                    (ColorF::rgb(0x211B30), ColorF::rgb(0x47386B), ColorF::rgb(0xBBA4FF))
+                } else {
+                    (ColorF::rgb(0x2A1822), ColorF::rgb(0x69344E), ColorF::rgb(0xFF9BB8))
+                };
+                let pill_rc = RectF::new(pill_x, cy + 7.0, pill_w, 24.0);
+                d2d.fill_rounded_rect(pill_rc, 6.0, pill_bg);
+                d2d.stroke_rounded_rect(pill_rc, 6.0, 1.0, pill_bd);
+                d2d.draw_text(&badge, RectF::new(pill_rc.left + 8.0, pill_rc.top, pill_rc.width() - 16.0, pill_rc.height()), 12.0, false, false, AlignH::Left, true, false, pill_fg);
+
+                // Right-aligned RAM / Paused label
+                let mem_str = if paused_only {
+                    "Paused".to_string()
+                } else if mem_mb > 0 {
+                    format!("{} MB", mem_mb)
+                } else if has_running_svc {
+                    "Service".to_string()
+                } else {
+                    "<1 MB".to_string()
+                };
+                let mem_col = if paused_only { ColorF::rgb(0x83D6AB) } else if mem_mb >= 40 { C_INK } else { C_MUTED };
+                d2d.draw_text(&mem_str, RectF::new(ix + iw - ram_w, cy + 4.0, ram_w - 4.0, 30.0), 13.0, mem_mb >= 40 && !paused_only, true, AlignH::Right, true, false, mem_col);
+
+                self.hits.push(HitRegion { id: hit_id, rect: rr, enabled: cb_enabled, min: 0, max: 0 });
+                cy += row_h;
+                if idx + 1 < list_count {
+                    d2d.fill_rect(RectF::new(ix + 4.0, cy - 2.0, iw - 8.0, 1.0), ColorF::argb(0x18FFFFFF));
+                }
+            }
+        }
+
+        card.bottom
+    }
+
+    fn start_cleaner_scan(&mut self, hwnd: HWND) {
+        if self.cleaner_busy { return; }
+        self.cleaner_busy = true;
+        self.cleaner_status = "Scanning background apps and services\u{2026}".into();
+        self.cleaner_status_error = false;
+        let slot = Arc::clone(&self.pending_cleaner_result);
+        let h_raw = hwnd as usize;
+        std::thread::spawn(move || {
+            let targets = cleaner::scan_targets();
+            if let Ok(mut g) = slot.lock() { *g = Some((targets, None)); }
+            if h_raw != 0 {
+                unsafe { crate::win32::PostMessageW(h_raw as HWND, WM_CLEANER_DONE, 0, 0); }
+            }
+        });
+    }
+
+    fn start_cleaner_pause(&mut self, hwnd: HWND) {
+        if self.cleaner_busy { return; }
+        let targets = self.cleaner_targets.clone();
+        self.cleaner_busy = true;
+        self.cleaner_status = "Pausing selected apps and services\u{2026}".into();
+        self.cleaner_status_error = false;
+        let slot = Arc::clone(&self.pending_cleaner_result);
+        let h_raw = hwnd as usize;
+        std::thread::spawn(move || {
+            let res = cleaner::pause_selected(&targets, h_raw as HWND);
+            let refreshed = cleaner::scan_targets();
+            if let Ok(mut g) = slot.lock() { *g = Some((refreshed, Some(res))); }
+            if h_raw != 0 {
+                unsafe { crate::win32::PostMessageW(h_raw as HWND, WM_CLEANER_DONE, 0, 0); }
+            }
+        });
+    }
+
+    fn start_cleaner_restore(&mut self, hwnd: HWND) {
+        if self.cleaner_busy { return; }
+        self.cleaner_busy = true;
+        self.cleaner_status = "Restoring paused Windows Services\u{2026}".into();
+        self.cleaner_status_error = false;
+        let slot = Arc::clone(&self.pending_cleaner_result);
+        let h_raw = hwnd as usize;
+        std::thread::spawn(move || {
+            let res = cleaner::restore_paused(h_raw as HWND);
+            let refreshed = cleaner::scan_targets();
+            if let Ok(mut g) = slot.lock() { *g = Some((refreshed, Some(res))); }
+            if h_raw != 0 {
+                unsafe { crate::win32::PostMessageW(h_raw as HWND, WM_CLEANER_DONE, 0, 0); }
+            }
+        });
+    }
+
+    fn on_cleaner_done(&mut self) {
+        self.cleaner_busy = false;
+        self.cleaner_loaded = true;
+        let Some((targets, res)) = self.pending_cleaner_result.lock().ok().and_then(|mut g| g.take()) else {
+            return;
+        };
+        self.cleaner_targets = targets;
+        if let Some(r) = res {
+            self.cleaner_status = r.message;
+            self.cleaner_status_error = r.uac_cancelled || (r.failed_services > 0 && r.stopped_services == 0 && r.started_services == 0 && r.closed_procs == 0);
+        } else {
+            self.cleaner_status.clear();
+            self.cleaner_status_error = false;
+        }
     }
 
     fn paint_surface_controls(
@@ -1443,6 +1711,9 @@ impl StudioState {
                 self.scroll_y = 0.0;
                 self.popup = PopupMode::None;
                 self.focus = TextFocus::None;
+                if idx == 5 && !self.cleaner_loaded && self.live_ipc {
+                    self.start_cleaner_scan(hwnd);
+                }
             }
             HitId::GeneralSwatch(i) => {
                 self.hex_text = hex_of(self.palette_colors[i]);
@@ -1537,6 +1808,39 @@ impl StudioState {
                 if self.send(StudioCommand::Exit, 0) && !hwnd.is_null() {
                     unsafe { DestroyWindow(hwnd); }
                 }
+            }
+            HitId::CleanerToggle(idx) => {
+                if let Some(t) = self.cleaner_targets.get_mut(idx) {
+                    t.selected = !t.selected;
+                    if self.live_ipc {
+                        cleaner::set_target_selected(&t.id, t.selected);
+                    }
+                }
+            }
+            HitId::CleanerPauseBtn => {
+                if self.live_ipc { self.start_cleaner_pause(hwnd); }
+            }
+            HitId::CleanerRestoreBtn => {
+                if self.live_ipc { self.start_cleaner_restore(hwnd); }
+            }
+            HitId::CleanerRefreshBtn => {
+                if self.live_ipc { self.start_cleaner_scan(hwnd); }
+            }
+            HitId::CleanerSelectSafeBtn => {
+                let mut prefs = if self.live_ipc { cleaner::load_selection_prefs() } else { Default::default() };
+                for t in &mut self.cleaner_targets {
+                    t.selected = t.safety == SafetyTier::Safe;
+                    prefs.insert(t.id.clone(), t.selected);
+                }
+                if self.live_ipc { cleaner::save_selection_prefs(&prefs); }
+            }
+            HitId::CleanerClearBtn => {
+                let mut prefs = if self.live_ipc { cleaner::load_selection_prefs() } else { Default::default() };
+                for t in &mut self.cleaner_targets {
+                    t.selected = false;
+                    prefs.insert(t.id.clone(), false);
+                }
+                if self.live_ipc { cleaner::save_selection_prefs(&prefs); }
             }
             _ => {}
         }
@@ -1813,6 +2117,11 @@ impl SettingsWindow {
                 self.state.tab = 0;
                 self.state.hex_text = hex_of(rgb);
                 self.state.popup = PopupMode::None;
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
+            WM_CLEANER_DONE => {
+                self.state.on_cleaner_done();
                 InvalidateRect(hwnd, null(), 0);
                 0
             }

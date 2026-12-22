@@ -617,3 +617,170 @@ fn shutdown_releases_only_the_owning_dispatchers_targets_once() {
         assert!(engine.targets.iter().all(|target| !target.active));
     }
 }
+
+#[test]
+fn paint_slots_reclaim_stale_entries_and_avoid_leaks() {
+    unsafe {
+        // Clear any leftover slots before testing.
+        for slot in PAINT_SLOTS.iter() {
+            slot.state.store(0, Ordering::Release);
+            slot.hbp.store(0, Ordering::Relaxed);
+            slot.hdc.store(0, Ordering::Relaxed);
+        }
+        for i in 1..=MAX_PAINT_SLOTS {
+            assert!(paint_slot_register(0x1000 + i, 0x2000 + i, 64, 32, 100));
+        }
+        // Full table rejects fresh inserts while all slots are young.
+        assert!(!paint_slot_register(0x9999, 0x8888, 64, 32, 200));
+        assert!(is_tracked_paint_dc(0x2001 as *mut c_void));
+
+        // Once older than PAINT_SLOT_STALE_MS, an orphaned slot is cleanly reclaimed.
+        assert!(paint_slot_register(0x9999, 0x8888, 128, 48, 100 + PAINT_SLOT_STALE_MS));
+        assert!(is_tracked_paint_dc(0x8888 as *mut c_void));
+        assert_eq!(paint_slot_take(0x9999), Some((128, 48)));
+        assert!(!is_tracked_paint_dc(0x8888 as *mut c_void));
+
+        for i in 1..=MAX_PAINT_SLOTS {
+            let _ = paint_slot_take(0x1000 + i);
+        }
+    }
+}
+
+#[test]
+fn process_object_name_formatting_handles_all_pids() {
+    let mut buf = [0u16; 64];
+    for (pid, expected) in [(0u32, "Local\\TS.TapMtx.0"), (42, "Local\\TS.TapMtx.42"), (u32::MAX, "Local\\TS.TapMtx.4294967295")] {
+        let ptr = format_pid_object_name(b"Local\\TS.TapMtx.", pid, &mut buf);
+        let len = unsafe { wstr_len(ptr) };
+        let got = String::from_utf16_lossy(&buf[..len]);
+        assert_eq!(got, expected);
+    }
+}
+
+#[test]
+fn visual_tree_watcher_retains_and_releases_engine_ref_count() {
+    unsafe {
+        let mut engine: TapEngine = zeroed();
+        engine.ref_count = AtomicU32::new(2);
+        let before_cb = ACTIVE_CALLBACKS.load(Ordering::Acquire);
+        let watcher = VisualTreeWatcher::create(&mut engine as *mut TapEngine);
+        assert!(!watcher.is_null());
+        assert_eq!(engine.ref_count.load(Ordering::Acquire), 3);
+        assert_eq!(ACTIVE_CALLBACKS.load(Ordering::Acquire), before_cb + 1);
+        com_release(watcher as *mut c_void);
+        assert_eq!(engine.ref_count.load(Ordering::Acquire), 2);
+        assert_eq!(ACTIVE_CALLBACKS.load(Ordering::Acquire), before_cb);
+    }
+}
+
+#[test]
+fn apply_to_target_never_holds_engine_lock_during_com_release() {
+    // A fake COM brush whose Release() tries to acquire engine.lock exclusively —
+    // would immediately self-deadlock if apply_to_target_on_ui_thread called com_release under self.lock.
+    #[repr(C)]
+    struct LockProbingObj {
+        vtable: *const *const c_void,
+        engine: *mut TapEngine,
+        releases: AtomicU32,
+        lock_acquired_in_release: AtomicU32,
+    }
+    unsafe extern "system" fn probe_add_ref(_: *mut c_void) -> u32 { 2 }
+    unsafe extern "system" fn probe_release(ptr: *mut c_void) -> u32 {
+        let obj = &*(ptr as *const LockProbingObj);
+        obj.releases.fetch_add(1, Ordering::AcqRel);
+        if !obj.engine.is_null() {
+            AcquireSRWLockExclusive(&mut (*obj.engine).lock);
+            ReleaseSRWLockExclusive(&mut (*obj.engine).lock);
+            obj.lock_acquired_in_release.fetch_add(1, Ordering::AcqRel);
+        }
+        1
+    }
+    unsafe extern "system" fn probe_put_brush(_: *mut c_void, _: *mut c_void) -> i32 { S_OK }
+    unsafe extern "system" fn probe_get_brush(_: *mut c_void, out: *mut *mut c_void) -> i32 {
+        *out = null_mut();
+        S_OK
+    }
+    unsafe extern "system" fn probe_put_opacity(_: *mut c_void, _: f64) -> i32 { S_OK }
+    unsafe extern "system" fn probe_get_opacity(_: *mut c_void, out: *mut f64) -> i32 {
+        *out = 1.0;
+        S_OK
+    }
+
+    let mut vtbl: [*const c_void; 16] = [null(); 16];
+    vtbl[1] = probe_add_ref as *const c_void;
+    vtbl[2] = probe_release as *const c_void;
+    vtbl[6] = probe_get_brush as *const c_void;
+    vtbl[7] = probe_put_brush as *const c_void;
+    vtbl[9] = probe_get_opacity as *const c_void;
+    vtbl[10] = probe_put_opacity as *const c_void;
+
+    unsafe {
+        let mut engine: TapEngine = zeroed();
+        let mut fake_ui = LockProbingObj {
+            vtable: vtbl.as_ptr(),
+            engine: &mut engine,
+            releases: AtomicU32::new(0),
+            lock_acquired_in_release: AtomicU32::new(0),
+        };
+        let mut fake_old_brush = LockProbingObj {
+            vtable: vtbl.as_ptr(),
+            engine: &mut engine,
+            releases: AtomicU32::new(0),
+            lock_acquired_in_release: AtomicU32::new(0),
+        };
+        let mut fake_orig_fill = LockProbingObj {
+            vtable: vtbl.as_ptr(),
+            engine: &mut engine,
+            releases: AtomicU32::new(0),
+            lock_acquired_in_release: AtomicU32::new(0),
+        };
+        engine.targets[0] = TrackedTarget {
+            active: true,
+            handle: 77,
+            kind: TARGET_KIND_FILL,
+            brush_iface_kind: BRUSH_IFACE_SHAPE,
+            ui_element: (&mut fake_ui as *mut LockProbingObj).cast(),
+            brush_iface: (&mut fake_ui as *mut LockProbingObj).cast(),
+            original_fill: (&mut fake_orig_fill as *mut LockProbingObj).cast(),
+            applied_brush: (&mut fake_old_brush as *mut LockProbingObj).cast(),
+            had_local_fill: true,
+            fill_overridden: true,
+            ..TrackedTarget::empty()
+        };
+        // Restoring to disabled clears applied_brush and releases fake_old_brush.
+        engine.apply_to_target_on_ui_thread(77, BackdropSettings::default_native());
+        assert!(fake_old_brush.releases.load(Ordering::Acquire) >= 1);
+        assert_eq!(
+            fake_old_brush.lock_acquired_in_release.load(Ordering::Acquire),
+            fake_old_brush.releases.load(Ordering::Acquire),
+            "com_release ran while engine.lock was held!"
+        );
+    }
+}
+
+#[test]
+fn standby_restore_preserves_targets_and_wake_name_formats_pid() {
+    let mut buf = [0u16; 64];
+    unsafe {
+        let ptr = format_pid_object_name(b"Local\\TS.TapWake.", 11128, &mut buf);
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 { len += 1; }
+        let s = String::from_utf16_lossy(&buf[..len]);
+        assert_eq!(s, "Local\\TS.TapWake.11128");
+    }
+
+    unsafe {
+        let mut engine: TapEngine = zeroed();
+        engine.host_kind = HOST_EXPLORER;
+        engine.standby = AtomicU32::new(1);
+        // While in standby, read_shared_settings always returns native defaults even if shared_view is null.
+        let s = engine.read_shared_settings();
+        assert!(!s.taskbar_enabled);
+        assert!(!s.shell_explorer_enabled);
+        // close_shared_ipc on an already-null IPC must be a safe no-op.
+        engine.close_shared_ipc();
+        assert!(engine.shared_view.is_null());
+        assert!(engine.shared_mapping.is_null());
+        assert!(engine.update_event.is_null());
+    }
+}

@@ -3,6 +3,7 @@ use std::mem::{size_of, zeroed};
 use std::process::{Child, Command};
 use std::ptr::{null, null_mut};
 
+use crate::cleaner;
 use crate::controller::{TaskbarController, WM_ASYNC_COMPACT_DONE, WM_ASYNC_REPAIR_DONE};
 use crate::palette::{StudioCommand, MAFIUM_ICON_BYTES};
 use crate::split::{WindowSplit, HOTKEY_MESSAGE, LEFT_HOTKEY, RIGHT_HOTKEY};
@@ -48,13 +49,24 @@ pub fn read_state64(cmd: StudioCommand, value: i32) -> i64 {
     if ok == 0 { -1 } else { state as i64 }
 }
 
-pub fn build_tray_menu_items(auto_hide: bool, overlay_taskbar: bool, can_toggle: bool, can_exit: bool) -> [TrayMenuItem; 4] {
-    [
-        TrayMenuItem::action(1, "Auto-hide taskbar", auto_hide, can_toggle),
-        TrayMenuItem::action(2, "Extend under taskbar", overlay_taskbar, can_toggle),
-        TrayMenuItem::separator(),
-        TrayMenuItem::action(3, "Exit", false, can_exit),
-    ]
+pub fn build_tray_menu_items(
+    auto_hide: bool,
+    overlay_taskbar: bool,
+    can_toggle: bool,
+    can_exit: bool,
+    has_paused: bool,
+) -> Vec<TrayMenuItem> {
+    let mut items = Vec::with_capacity(7);
+    items.push(TrayMenuItem::action(1, "Auto-hide taskbar", auto_hide, can_toggle));
+    items.push(TrayMenuItem::action(2, "Extend under taskbar", overlay_taskbar, can_toggle));
+    items.push(TrayMenuItem::separator());
+    items.push(TrayMenuItem::action(4, "Pause background apps", false, true));
+    if has_paused {
+        items.push(TrayMenuItem::action(5, "Restore paused apps", false, true));
+    }
+    items.push(TrayMenuItem::separator());
+    items.push(TrayMenuItem::action(3, "Exit", false, can_exit));
+    items
 }
 
 thread_local! {
@@ -154,11 +166,13 @@ impl BackgroundStudio {
         let Some(pointer) = try_get_pointer() else { return; };
         self.controller.synchronize_auto_hide();
         let can_toggle = !self.controller.repair_in_progress() && self.controller.taskbar_available;
+        let has_paused = cleaner::paused_service_count() > 0;
         let items = build_tray_menu_items(
             self.controller.auto_hide,
             self.controller.overlay_taskbar,
             can_toggle,
             !self.controller.repair_in_progress(),
+            has_paused,
         );
         let sel = tray_menu::show(self.window, pointer.x as i32, pointer.y as i32, &items);
         if sel == 1 && !self.controller.repair_in_progress() {
@@ -167,6 +181,19 @@ impl BackgroundStudio {
         } else if sel == 2 && !self.controller.repair_in_progress() {
             let next = !self.controller.overlay_taskbar;
             self.controller.set_overlay_taskbar(next);
+        } else if sel == 4 {
+            let owner = self.window as usize;
+            std::thread::spawn(move || {
+                let targets = cleaner::scan_targets();
+                let _ = cleaner::pause_selected(&targets, owner as HWND);
+                trim_process_memory();
+            });
+        } else if sel == 5 {
+            let owner = self.window as usize;
+            std::thread::spawn(move || {
+                let _ = cleaner::restore_paused(owner as HWND);
+                trim_process_memory();
+            });
         } else if sel == 3 && !self.controller.repair_in_progress() {
             self.request_exit();
         }
@@ -306,7 +333,10 @@ impl BackgroundStudio {
             crate::overlay::WM_MOVE_SIZE => { self.controller.on_move_size(lp as HWND, wp != 0); 0 }
             QUIT_MESSAGE => { PostQuitMessage(0); 0 }
             0x001A | 0x007E | 0x0320 => {
-                self.controller.on_theme_changed();
+                // Never run synchronous cross-process Shell/DWM calls inside HWND_BROADCAST
+                // (WM_SETTINGCHANGE / WM_DISPLAYCHANGE / WM_DWMCOLORIZATIONCOLORCHANGED),
+                // or Explorer/games/display switches can deadlock waiting on us.
+                self.controller.schedule_theme_changed();
                 DefWindowProcW(handle, msg, wp, lp)
             }
             REQUEST_MSG => {

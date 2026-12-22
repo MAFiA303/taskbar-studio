@@ -16,9 +16,10 @@ use crate::palette::{
 use crate::split::{DEFAULT_LEFT_WIDTH, MAX_LEFT_WIDTH, MIN_LEFT_WIDTH};
 use crate::theme::{local_folder, read_bool_attr, read_int_attr, save_text_atomic, try_read_attr, ThemeStore};
 use crate::win32::{
-    find_window, get_prop, high_contrast_enabled, is_taskbar_auto_hidden, read_extended_style,
-    remove_prop, set_taskbar_auto_hide, trim_process_memory, write_extended_style, KillTimer,
-    PostMessageW, SetLayeredWindowAttributes, SetTimer, HWND,
+    find_window, get_prop, high_contrast_enabled, is_any_fullscreen_game_active,
+    is_taskbar_auto_hidden, read_extended_style, remove_prop, set_taskbar_auto_hide,
+    trim_process_memory, write_extended_style, KillTimer, PostMessageW,
+    SetLayeredWindowAttributes, SetTimer, HWND,
 };
 
 pub const COMPACT_TIMER_ID: usize = 1;
@@ -26,6 +27,7 @@ pub const REVEAL_TIMER_ID: usize = 2;
 pub const BACKDROP_TIMER_ID: usize = 3;
 pub const SAVE_TIMER_ID: usize = 5;
 pub const OVERLAY_TIMER_ID: usize = 6;
+pub const THEME_CHANGE_TIMER_ID: usize = 8;
 pub const WM_ASYNC_COMPACT_DONE: u32 = 0x8006;
 pub const WM_ASYNC_REPAIR_DONE: u32 = 0x8007;
 
@@ -95,6 +97,7 @@ pub struct TaskbarController {
     backdrop_timer: Win32Timer,
     save_timer: Win32Timer,
     overlay_timer: Win32Timer,
+    theme_change_timer: Win32Timer,
 
     measured_layout: Option<TaskbarLayout>,
     measurer: CompactMeasurer,
@@ -149,6 +152,7 @@ impl TaskbarController {
             backdrop_timer: Win32Timer::new(BACKDROP_TIMER_ID, 2000),
             save_timer: Win32Timer::new(SAVE_TIMER_ID, 300),
             overlay_timer: Win32Timer::new(OVERLAY_TIMER_ID, 250),
+            theme_change_timer: Win32Timer::new(THEME_CHANGE_TIMER_ID, 180),
             measured_layout: None,
             measurer: CompactMeasurer::new(),
             pending_repair: Arc::new(Mutex::new(None)),
@@ -235,6 +239,7 @@ impl TaskbarController {
         self.backdrop_timer.bind(host_window);
         self.save_timer.bind(host_window);
         self.overlay_timer.bind(host_window);
+        self.theme_change_timer.bind(host_window);
 
         restore_legacy_taskbar_opacity();
         self.refresh_tint_color();
@@ -255,6 +260,10 @@ impl TaskbarController {
             SAVE_TIMER_ID => self.save_pending_settings(),
             OVERLAY_TIMER_ID => self.refresh_overlay(),
             PREVIEW_TIMER_ID if self.overlay_taskbar => self.overlay.update_preview(),
+            THEME_CHANGE_TIMER_ID => {
+                self.theme_change_timer.stop();
+                self.on_theme_changed();
+            }
             _ => {}
         }
     }
@@ -450,7 +459,13 @@ impl TaskbarController {
         if self.color_version <= 0 { self.color_version = 1; }
     }
 
+    pub fn schedule_theme_changed(&mut self) {
+        self.theme_change_timer.stop();
+        self.theme_change_timer.start();
+    }
+
     pub fn on_theme_changed(&mut self) {
+        self.theme_change_timer.stop();
         self.overlay.invalidate_auto_hide_cache();
         if self.refresh_tint_color() { self.bump_color_version(); }
         if self.needs_backdrop() || self.needs_any_shell_theme() { self.refresh_backdrop(true); }
@@ -621,8 +636,14 @@ impl TaskbarController {
             }
             // Fast local HRGN check (<5µs): if Windows externally reset Shell_TrayWnd's HRGN,
             // snap compact mode right back immediately without waiting for UI Automation.
-            if self.measured_layout.is_some() && !self.taskbar.is_intact(pos.window) {
+            let intact = self.measured_layout.is_some() && self.taskbar.is_intact(pos.window);
+            if self.measured_layout.is_some() && !intact {
                 self.apply_layout_detail(Some(&pos));
+            }
+            // While a fullscreen game/video is active and our compact HRGN is already intact,
+            // skip cross-process UI Automation polling into explorer.exe's XAML thread.
+            if intact && self.compact_steady_ticks >= 3 && is_any_fullscreen_game_active() {
+                return;
             }
         }
         self.measuring = true;
@@ -794,6 +815,7 @@ impl TaskbarController {
         self.reveal_timer.stop();
         self.backdrop_timer.stop();
         self.overlay_timer.stop();
+        self.theme_change_timer.stop();
         if self.save_timer.enabled { self.save_pending_settings(); }
         self.overlay_taskbar = false;
         self.overlay.restore();
@@ -837,6 +859,17 @@ mod tests {
         let mut c = TaskbarController::new(PathBuf::new());
         c.on_timer(COMPACT_TIMER_ID);
         assert!(!c.measuring);
+    }
+
+    #[test]
+    fn broadcast_theme_changes_are_debounced_not_synchronous() {
+        let mut c = TaskbarController::new(PathBuf::new());
+        c.compact = true;
+        c.compact_steady_ticks = 3;
+        c.schedule_theme_changed();
+        assert!(c.theme_change_timer.enabled, "broadcast must arm debounce timer");
+        assert!(!c.measuring, "broadcast must not synchronously invoke compact/shell refresh");
+        assert_eq!(c.compact_steady_ticks, 3);
     }
 }
 
