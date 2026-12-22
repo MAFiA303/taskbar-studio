@@ -250,8 +250,52 @@ impl ThemeStore {
             RegVal::Dword(0),
             RegVal::Dword(1),
         ];
-        self.save_backup(&previous)?;
-        write_with_rollback(&values, &previous)
+        self.apply_values_with(&previous, &values, write_with_rollback)
+    }
+
+    fn apply_values_with<W>(&self, previous: &[RegVal; 7], values: &[RegVal; 7], write_fn: W) -> Result<(), String>
+    where
+        W: FnOnce(&[RegVal; 7], &[RegVal; 7]) -> Result<(), String>,
+    {
+        // Preserve the user's original Windows theme backup across repeated applies.
+        let created_backup = !self.has_backup();
+        if created_backup {
+            self.save_backup(previous)?;
+        }
+        if let Err(err) = write_fn(values, previous) {
+            if created_backup {
+                let _ = fs::remove_file(&self.backup_path);
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn apply_simulated_for_test(&self, original_abgr: i32, new_abgr: i32, fail_write: bool) -> Result<(), String> {
+        let make_theme = |abgr: i32| [
+            RegVal::Dword(0),
+            RegVal::Binary(vec![0u8; 32]),
+            RegVal::Dword(abgr),
+            RegVal::Dword(abgr),
+            RegVal::Dword(abgr),
+            RegVal::Dword(0),
+            RegVal::Dword(1),
+        ];
+        let prev = make_theme(original_abgr);
+        let vals = make_theme(new_abgr);
+        self.apply_values_with(&prev, &vals, |_, _| {
+            if fail_write { Err("simulated registry error".into()) } else { Ok(()) }
+        })
+    }
+
+    #[cfg(test)]
+    pub fn backup_accent_for_test(&self) -> Result<i32, String> {
+        let loaded = self.load_backup()?;
+        match loaded[2] {
+            RegVal::Dword(v) => Ok(v),
+            _ => Err("missing AccentColorMenu".into()),
+        }
     }
 
     pub fn undo(&self) -> Result<(), String> {
@@ -338,24 +382,46 @@ fn write_theme(values: &[RegVal; 7], attempt_all: bool) -> Result<(), String> {
     Ok(())
 }
 
+const ERROR_FILE_NOT_FOUND: i32 = 2;
+const ERROR_PATH_NOT_FOUND: i32 = 3;
+
+pub fn reg_error_is_missing(code: i32) -> bool {
+    code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND
+}
+
 fn reg_read_value(subkey: &str, name: &str) -> Result<RegVal, String> {
     let sub_w = utf16(subkey);
     let name_w = utf16(name);
     let mut hkey: HKEY = null_mut();
-    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) } != 0 {
-        return Ok(RegVal::Missing);
+    let open_rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if open_rc != 0 {
+        return if reg_error_is_missing(open_rc) {
+            Ok(RegVal::Missing)
+        } else {
+            Err(format!("Registry open failed ({}) for {}", open_rc, name))
+        };
     }
     let mut kind: DWORD = 0;
     let mut len: DWORD = 0;
     let rc = unsafe { RegQueryValueExW(hkey, name_w.as_ptr(), null_mut(), &mut kind, null_mut(), &mut len) };
     if rc != 0 {
         unsafe { RegCloseKey(hkey); }
-        return Ok(RegVal::Missing);
+        return if reg_error_is_missing(rc) {
+            Ok(RegVal::Missing)
+        } else {
+            Err(format!("Registry read failed ({}) for {}", rc, name))
+        };
     }
     let mut buf = vec![0u8; len as usize];
     let rc2 = unsafe { RegQueryValueExW(hkey, name_w.as_ptr(), null_mut(), &mut kind, buf.as_mut_ptr(), &mut len) };
     unsafe { RegCloseKey(hkey); }
-    if rc2 != 0 { return Ok(RegVal::Missing); }
+    if rc2 != 0 {
+        return if reg_error_is_missing(rc2) {
+            Ok(RegVal::Missing)
+        } else {
+            Err(format!("Registry read failed ({}) for {}", rc2, name))
+        };
+    }
     buf.truncate(len as usize);
     match kind {
         REG_DWORD if buf.len() >= 4 => Ok(RegVal::Dword(i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]))),
@@ -370,9 +436,18 @@ fn reg_write_value(subkey: &str, name: &str, val: &RegVal) -> Result<(), String>
     match val {
         RegVal::Missing => {
             let mut hkey: HKEY = null_mut();
-            if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub_w.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) } == 0 {
-                let _ = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
-                unsafe { RegCloseKey(hkey); }
+            let open_rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub_w.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) };
+            if open_rc != 0 {
+                return if reg_error_is_missing(open_rc) {
+                    Ok(())
+                } else {
+                    Err(format!("Registry open failed ({}) for {}", open_rc, name))
+                };
+            }
+            let del_rc = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
+            unsafe { RegCloseKey(hkey); }
+            if del_rc != 0 && !reg_error_is_missing(del_rc) {
+                return Err(format!("Registry delete failed ({}) for {}", del_rc, name));
             }
             Ok(())
         }

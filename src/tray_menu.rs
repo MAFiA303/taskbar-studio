@@ -11,11 +11,11 @@ use crate::win32::{
     CreateSolidBrush, CreateWindowExW, DefWindowProcW, DeleteObject, DestroyWindow,
     DispatchMessageW, DrawTextW, EndPaint, ExtCreatePen, FillRect, GetDC, GetMessageW,
     GetModuleHandleW, GetMonitorInfoW, GetStockObject, GetSystemMetrics, GetTextExtentPoint32W,
-    InvalidateRect, LoadCursorW, MonitorFromPoint, Polyline, PostQuitMessage, Rectangle,
-    RegisterClassExW, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetFocus, SetForegroundWindow,
-    SetTextColor, ShowWindow, TrackMouseEvent, TranslateMessage, UpdateWindow, DWORD, HFONT, HWND,
-    LOGBRUSH, LPARAM, LRESULT, MONITORINFO, MSG, PAINTSTRUCT, POINT, RECT, SIZE, TRACKMOUSEEVENT,
-    UINT, WNDCLASSEXW, WPARAM,
+    InvalidateRect, LoadCursorW, MonitorFromPoint, Polyline, PostMessageW, PostQuitMessage,
+    Rectangle, RegisterClassExW, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetFocus,
+    SetForegroundWindow, SetTextColor, ShowWindow, TrackMouseEvent, TranslateMessage, UpdateWindow,
+    DWORD, HFONT, HWND, LOGBRUSH, LPARAM, LRESULT, MONITORINFO, MSG, PAINTSTRUCT, POINT, RECT,
+    SIZE, TRACKMOUSEEVENT, UINT, WNDCLASSEXW, WPARAM,
 };
 
 const WINDOW_CLASS: &str = "TaskbarStudio.TrayMenu";
@@ -280,6 +280,16 @@ impl<'a> MenuState<'a> {
         }
     }
 
+    unsafe fn close_menu(&mut self, window: HWND) {
+        if !self.closed {
+            self.closed = true;
+            if !window.is_null() {
+                // Wake GetMessageW even when closure came from a non-queued message (WM_ACTIVATE/WM_KILLFOCUS).
+                PostMessageW(window, 0, 0, 0);
+            }
+        }
+    }
+
     unsafe fn wnd_proc(&mut self, window: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             0x0014 => 1, // WM_ERASEBKGND
@@ -326,13 +336,13 @@ impl<'a> MenuState<'a> {
                 let hit = self.layout.hit_test(mx, my, self.items);
                 if hit >= 0 && self.items[hit as usize].enabled {
                     self.selected_id = self.items[hit as usize].id;
-                    self.closed = true;
+                    self.close_menu(window);
                 }
                 0
             }
             0x0100 => {
                 let vk = wp as i32;
-                if vk == 0x1B { self.closed = true; return 0; }
+                if vk == 0x1B { self.close_menu(window); return 0; }
                 if vk == 0x26 || vk == 0x28 {
                     self.move_selection(if vk == 0x28 { 1 } else { -1 });
                     InvalidateRect(window, null(), 0);
@@ -340,16 +350,16 @@ impl<'a> MenuState<'a> {
                 }
                 if (vk == 0x0D || vk == 0x20) && self.hovered_index >= 0 && self.items[self.hovered_index as usize].enabled {
                     self.selected_id = self.items[self.hovered_index as usize].id;
-                    self.closed = true;
+                    self.close_menu(window);
                 }
                 0
             }
             0x0006 => {
-                if (wp & 0xFFFF) == 0 { self.closed = true; }
+                if (wp & 0xFFFF) == 0 { self.close_menu(window); }
                 0
             }
             0x0008 | 0x001F => {
-                self.closed = true;
+                self.close_menu(window);
                 0
             }
             _ => DefWindowProcW(window, msg, wp, lp),
@@ -371,7 +381,10 @@ unsafe extern "system" fn static_wnd_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp:
 pub fn show(owner: HWND, pointer_x: i32, pointer_y: i32, items: &[TrayMenuItem]) -> i32 {
     let existing = ACTIVE_MENU.with(|c| c.get());
     if !existing.is_null() {
-        unsafe { (*existing).closed = true; }
+        unsafe {
+            let hwnd = (*existing).hwnd;
+            (*existing).close_menu(hwnd);
+        }
         return 0;
     }
     if items.is_empty() { return 0; }
@@ -465,14 +478,19 @@ pub fn show(owner: HWND, pointer_x: i32, pointer_y: i32, items: &[TrayMenuItem])
             UpdateWindow(st.hwnd);
         }
         let mut msg = MSG::default();
-        while !st.closed && unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
+        while !st.closed {
+            let gm = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
+            if gm == 0 {
+                // GetMessageW returns 0 on WM_QUIT; re-post so the outer host loop exits cleanly.
+                unsafe { PostQuitMessage(msg.wParam as i32); }
+                break;
+            }
+            if gm < 0 {
+                break;
+            }
             unsafe {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
-            }
-            if msg.message == 0x0012 {
-                unsafe { PostQuitMessage(msg.wParam as i32); }
-                break;
             }
         }
         unsafe { DestroyWindow(st.hwnd); }

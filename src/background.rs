@@ -83,6 +83,7 @@ struct BackgroundStudio {
     owns_icon: bool,
     settings: Option<Child>,
     pending_color: Option<i32>,
+    pending_tray_menu: bool,
 }
 
 impl BackgroundStudio {
@@ -98,6 +99,7 @@ impl BackgroundStudio {
             owns_icon: false,
             settings: None,
             pending_color: None,
+            pending_tray_menu: false,
         }
     }
 
@@ -162,8 +164,8 @@ impl BackgroundStudio {
         }
     }
 
-    fn open_tray_menu(&mut self) {
-        let Some(pointer) = try_get_pointer() else { return; };
+    fn prepare_tray_menu(&mut self) -> Option<(HWND, i32, i32, Vec<TrayMenuItem>)> {
+        let pointer = try_get_pointer()?;
         self.controller.synchronize_auto_hide();
         let can_toggle = !self.controller.repair_in_progress() && self.controller.taskbar_available;
         let has_paused = cleaner::paused_service_count() > 0;
@@ -174,7 +176,10 @@ impl BackgroundStudio {
             !self.controller.repair_in_progress(),
             has_paused,
         );
-        let sel = tray_menu::show(self.window, pointer.x as i32, pointer.y as i32, &items);
+        Some((self.window, pointer.x as i32, pointer.y as i32, items))
+    }
+
+    fn finish_tray_menu(&mut self, sel: i32) {
         if sel == 1 && !self.controller.repair_in_progress() {
             let next = !self.controller.auto_hide;
             self.controller.set_auto_hide(next);
@@ -358,7 +363,12 @@ impl BackgroundStudio {
             TRAY_MESSAGE => {
                 let ev = lp as i32;
                 if ev == 0x0202 || ev == 0x0203 { self.open_settings(None); }
-                else if ev == 0x0205 { self.open_tray_menu(); }
+                else if ev == 0x0205 {
+                    // Defer the modal tray menu until after DispatchMessageW returns so no
+                    // &mut BackgroundStudio reference stays alive across re-entrant messages.
+                    self.pending_tray_menu = true;
+                    PostMessageW(handle, 0, 0, 0);
+                }
                 0
             }
             0x0010 => 0,
@@ -418,19 +428,24 @@ pub fn run(minimized: bool) -> i32 {
         hIconSm: icon,
     };
     if unsafe { RegisterClassExW(&wc) } != 0 {
-        ACTIVE_HOST.with(|c| c.set(&mut host as *mut BackgroundStudio));
-        host.window = unsafe {
+        let host_ptr: *mut BackgroundStudio = &mut host;
+        ACTIVE_HOST.with(|c| c.set(host_ptr));
+        let hwnd = unsafe {
             CreateWindowExW(0x0000_0080, cls_w.as_ptr(), title_w.as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), module, null_mut())
         };
-        if !host.window.is_null() {
-            host.set_tray_icon(true);
-            if host.shell_message != 0 && unsafe { RegisterShellHookWindow(host.window) } == 0 {
-                host.shell_message = 0;
+        unsafe { (*host_ptr).window = hwnd; }
+        if !hwnd.is_null() {
+            unsafe {
+                let h = &mut *host_ptr;
+                h.set_tray_icon(true);
+                if h.shell_message != 0 && RegisterShellHookWindow(hwnd) == 0 {
+                    h.shell_message = 0;
+                }
+                h.controller.start(hwnd);
+                h.window_split.set_shortcuts(hwnd, h.controller.split_enabled);
+                if !minimized { h.open_settings(None); }
+                SetTimer(hwnd, STARTUP_TRIM_TIMER_ID, 1500, null());
             }
-            host.controller.start(host.window);
-            host.window_split.set_shortcuts(host.window, host.controller.split_enabled);
-            if !minimized { host.open_settings(None); }
-            unsafe { SetTimer(host.window, STARTUP_TRIM_TIMER_ID, 1500, null()); }
 
             let mut msg = MSG::default();
             while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
@@ -438,21 +453,38 @@ pub fn run(minimized: bool) -> i32 {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
+                let menu_req = unsafe {
+                    let h = &mut *host_ptr;
+                    if h.pending_tray_menu {
+                        h.pending_tray_menu = false;
+                        h.prepare_tray_menu()
+                    } else {
+                        None
+                    }
+                };
+                if let Some((owner, px, py, items)) = menu_req {
+                    // Zero &mut BackgroundStudio borrows are live while tray_menu::show pumps messages.
+                    let sel = tray_menu::show(owner, px, py, &items);
+                    unsafe { (*host_ptr).finish_tray_menu(sel); }
+                }
             }
 
-            unsafe { KillTimer(host.window, STARTUP_TRIM_TIMER_ID); }
-            if host.shell_message != 0 {
-                unsafe { DeregisterShellHookWindow(host.window); }
+            unsafe {
+                let h = &mut *host_ptr;
+                KillTimer(hwnd, STARTUP_TRIM_TIMER_ID);
+                if h.shell_message != 0 {
+                    DeregisterShellHookWindow(hwnd);
+                }
+                h.controller.dispose();
+                h.window_split.set_shortcuts(hwnd, false);
+                h.set_tray_icon(false);
+                let editor = h.settings_window();
+                if !editor.is_null() {
+                    PostMessageW(editor, 0x0010, 0, 0);
+                }
+                DestroyWindow(hwnd);
+                h.window = null_mut();
             }
-            host.controller.dispose();
-            host.window_split.set_shortcuts(host.window, false);
-            host.set_tray_icon(false);
-            let editor = host.settings_window();
-            if !editor.is_null() {
-                unsafe { PostMessageW(editor, 0x0010, 0, 0); }
-            }
-            unsafe { DestroyWindow(host.window); }
-            host.window = null_mut();
         }
         ACTIVE_HOST.with(|c| c.set(null_mut()));
     }

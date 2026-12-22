@@ -986,4 +986,226 @@ mod tests {
         unsafe { CloseHandle(ev); }
         assert_eq!(wait, 0, "try_wake_resident_explorer_tap must signal Local\\TS.TapWake.<pid>");
     }
+
+    #[test]
+    fn studio_ui_clips_body_hits_reclamps_scroll_and_fits_narrow_layout() {
+        use crate::cleaner::{AppTarget, SafetyTier};
+        use crate::studio_ui::{CheckId, HitId, StudioState};
+
+        let make_row = |i: usize| AppTarget {
+            id: format!("app_{i}"),
+            name: format!("Background App {i}"),
+            hint: "Background tray".into(),
+            safety: SafetyTier::Safe,
+            selected: true,
+            running_services: vec![],
+            paused_services: vec![],
+            running_pids: vec![1000 + i as u32],
+            memory_mb: 25,
+            proc_count: 1,
+        };
+
+        // Bug #8: Scrollable body hits must be clipped so they never shadow Footer or Header.
+        let mut st = StudioState::new(false);
+        st.connected = true;
+        st.taskbar_available = true;
+        st.tab = 5;
+        st.cleaner_loaded = true;
+        st.cleaner_targets = (0..20).map(make_row).collect();
+        let _ = render_offscreen_bgra(&mut st, 816, 600).unwrap();
+
+        let exit_rc = st.find_hit(HitId::ExitAppBtn).expect("ExitAppBtn must exist");
+        assert_eq!(
+            st.hit_test_id((exit_rc.left + exit_rc.right) * 0.5, (exit_rc.top + exit_rc.bottom) * 0.5),
+            Some(HitId::ExitAppBtn),
+            "Scrolled Processes rows must never shadow Footer ExitAppBtn"
+        );
+        let startup_rc = st.find_hit(HitId::Check(CheckId::LaunchAtSignIn)).expect("LaunchAtSignIn must exist");
+        assert_eq!(
+            st.hit_test_id((startup_rc.left + startup_rc.right) * 0.5, (startup_rc.top + startup_rc.bottom) * 0.5),
+            Some(HitId::Check(CheckId::LaunchAtSignIn)),
+            "Scrolled Processes rows must never shadow Footer LaunchAtSignIn"
+        );
+
+        st.scroll_y = 200.0;
+        let _ = render_offscreen_bgra(&mut st, 816, 600).unwrap();
+        assert_eq!(
+            st.hit_test_id(200.0, 30.0),
+            None,
+            "Scrolled-above body widgets must not remain clickable inside the Header"
+        );
+
+        // Bug #9: Shrinking content while scrolled down must clamp and repaint in the same frame.
+        st.scroll_y = 400.0;
+        st.cleaner_targets = (0..2).map(make_row).collect();
+        let _ = render_offscreen_bgra(&mut st, 816, 600).unwrap();
+        assert_eq!(st.scroll_y, 0.0, "scroll_y must clamp to 0 when list shrinks");
+        let tab0 = st.find_hit(HitId::Tab(0)).expect("Tab 0 must be visible on the first frame after shrink");
+        assert!(tab0.top >= 60.0, "Tab 0 must be drawn inside the visible viewport, got top={}", tab0.top);
+
+        // Bug #11: Narrow MinWidth (640x500 DIP window -> 624x500 client area) must not overflow or overlap.
+        let card_inner_right = 624.0 - 22.0 - 18.0;
+        st.tab = 1;
+        st.scroll_y = 0.0;
+        let _ = render_offscreen_bgra(&mut st, 624, 500).unwrap();
+        // Scroll to bottom of the 500px-tall viewport so the wrapped Auto-hide row is visible inside body_clip.
+        st.scroll_y = st.max_scroll_y;
+        let _ = render_offscreen_bgra(&mut st, 624, 500).unwrap();
+        let auto_hide = st.find_hit(HitId::Check(CheckId::AutoHide)).expect("AutoHide checkbox must exist");
+        assert!(
+            auto_hide.right <= card_inner_right + 1.0,
+            "Auto-hide checkbox right ({}) must stay inside narrow card ({})",
+            auto_hide.right, card_inner_right
+        );
+
+        st.tab = 5;
+        st.scroll_y = 0.0;
+        let _ = render_offscreen_bgra(&mut st, 624, 500).unwrap();
+        let refresh = st.find_hit(HitId::CleanerRefreshBtn).expect("Refresh button must exist");
+        let safe = st.find_hit(HitId::CleanerSelectSafeBtn).expect("Safe only button must exist");
+        let clear = st.find_hit(HitId::CleanerClearBtn).expect("Clear button must exist");
+        assert!(
+            refresh.right < safe.left || refresh.bottom <= safe.top,
+            "Refresh ({:?}) and Safe only ({:?}) must not overlap at MinWidth",
+            refresh, safe
+        );
+        assert!(clear.right <= card_inner_right + 1.0, "Clear button must stay inside narrow card");
+    }
+
+    #[test]
+    fn tray_menu_preserves_wm_quit_and_wakes_on_deactivate() {
+        use crate::tray_menu::{show, TrayMenuItem};
+        use crate::win32::{PeekMessageW, PostQuitMessage, MSG};
+
+        let items = vec![
+            TrayMenuItem::action(1, "Auto-hide taskbar", false, true),
+            TrayMenuItem::action(3, "Exit", false, true),
+        ];
+
+        // Run on a dedicated thread so PostQuitMessage stays isolated from other tests.
+        let (reposted, exit_code) = std::thread::spawn(move || unsafe {
+            PostQuitMessage(77);
+            let _ = show(null_mut(), 100, 100, &items);
+            let mut msg = MSG::default();
+            let got = PeekMessageW(&mut msg, null_mut(), 0x0012, 0x0012, 1) != 0;
+            (got, msg.wParam as i32)
+        }).join().unwrap();
+        assert!(reposted, "tray_menu::show must re-post WM_QUIT so the host loop exits cleanly");
+        assert_eq!(exit_code, 77);
+
+        let src = include_str!("tray_menu.rs");
+        assert!(
+            src.contains("PostMessageW("),
+            "tray_menu must wake GetMessageW with PostMessageW when closed by non-queued WM_ACTIVATE/WM_KILLFOCUS"
+        );
+    }
+
+    #[test]
+    fn studio_ui_background_and_theme_batch2_invariants() {
+        let ui_src = include_str!("studio_ui.rs");
+        let bg_src = include_str!("background.rs");
+        let theme_src = include_str!("theme.rs");
+
+        // Bug #10: SIZE_MINIMIZED must not kill Settings mid-cleaner op, and run_settings must join worker.
+        let wm_size = ui_src.split_once("0x0005 => {").unwrap().1.split_once("0x0024 => {").unwrap().0;
+        assert!(wm_size.contains("should_destroy_on_minimize") || wm_size.contains("cleaner_busy"),
+            "WM_SIZE(SIZE_MINIMIZED) must guard against destroying Settings while cleaner is busy");
+        assert!(ui_src.contains("join_cleaner_worker"), "run_settings must join cleaner worker before exit");
+
+        // Bug #11: WM_DPICHANGED must resize/move using the suggested RECT.
+        let wm_dpi = ui_src.split_once("0x02E0 => {").unwrap().1.split_once("0x0113 => {").unwrap().0;
+        assert!(wm_dpi.contains("SetWindowPos("), "WM_DPICHANGED must apply the suggested RECT via SetWindowPos");
+
+        // Bug #12: Handle WM_CAPTURECHANGED (0x0215) and WM_CANCELMODE (0x001F).
+        assert!(ui_src.contains("0x0215") && ui_src.contains("0x001F"),
+            "SettingsWindow must cancel slider drag on WM_CAPTURECHANGED and WM_CANCELMODE");
+
+        // Bug #14: No nested modal loops inside wnd_proc (&mut aliasing UB).
+        let bg_handle = bg_src.split_once("unsafe fn handle_message(").unwrap().1
+            .split_once("unsafe extern \"system\" fn host_wnd_proc").unwrap().0;
+        assert!(!bg_handle.contains("open_tray_menu(") && !bg_handle.contains("tray_menu::show("),
+            "host_wnd_proc must defer tray_menu::show outside DispatchMessageW to avoid &mut aliasing UB");
+        let ui_mousedown = ui_src.split_once("fn handle_mouse_down(").unwrap().1
+            .split_once("fn toggle_checkbox(").unwrap().0;
+        assert!(!ui_mousedown.contains("MessageBoxW("),
+            "settings_wnd_proc must defer MessageBoxW outside DispatchMessageW to avoid &mut aliasing UB");
+
+        // Bug #14b: apply_shell_snapshot must delegate to atomic sync_color_slots_with instead of
+        // advancing last_color_version before all 13 ReadColorSlot calls succeed.
+        let shell_snap = ui_src.split_once("pub fn apply_shell_snapshot(").unwrap().1
+            .split_once("pub fn sync_color_slots_with").unwrap().0;
+        assert!(!shell_snap.contains("self.last_color_version = ver;"),
+            "apply_shell_snapshot must only advance last_color_version after all 13 color slot reads succeed");
+        assert!(shell_snap.contains("self.sync_color_slots_with("));
+
+        // Bug #15: ThemeStore::apply must preserve original backup across repeated applies & check ERROR_FILE_NOT_FOUND.
+        let apply_fn = theme_src.split_once("pub fn apply(").unwrap().1.split_once("pub fn undo(").unwrap().0;
+        assert!(!apply_fn.contains("self.save_backup(&previous)?;"),
+            "ThemeStore::apply must not unconditionally overwrite an existing theme-backup.xml");
+        let reg_read = theme_src.split_once("fn reg_read_value(").unwrap().1.split_once("fn reg_write_value(").unwrap().0;
+        assert!(reg_read.contains("reg_error_is_missing("),
+            "reg_read_value must distinguish ERROR_FILE_NOT_FOUND from access/read errors");
+    }
+
+    #[test]
+    fn studio_ui_color_sync_slider_cancel_and_theme_backup_behavior() {
+        use crate::studio_ui::{HitId, SliderId, StudioState};
+        use crate::theme::{reg_error_is_missing, ThemeStore};
+
+        // Bug #10: Minimize must not destroy Settings while cleaner is busy.
+        let mut st = StudioState::new(false);
+        assert!(st.should_destroy_on_minimize());
+        st.cleaner_busy = true;
+        assert!(!st.should_destroy_on_minimize());
+
+        // Bug #14b: Partial ReadColorSlot timeout (< 0) must not advance color version or clobber colors.
+        let initial_surf = st.surface_colors;
+        let initial_pal = st.palette_colors;
+        let ok = st.sync_color_slots_with(5, |slot| if slot == 12 { -1 } else { 0x112233 + slot });
+        assert!(!ok, "Partial IPC timeout must fail atomic color slot sync");
+        assert_eq!(st.surface_colors, initial_surf);
+        assert_eq!(st.palette_colors, initial_pal);
+        let ok2 = st.sync_color_slots_with(5, |slot| 0x223300 + slot);
+        assert!(ok2);
+        assert_eq!(st.surface_colors[0], 0x223300);
+        assert_eq!(st.palette_colors[5], 0x223300 + 15);
+
+        // Bug #12: cancel_slider_drag clears active drag cleanly when capture is lost.
+        st.connected = true;
+        st.tab = 0;
+        let _ = render_offscreen_bgra(&mut st, 816, 760).unwrap();
+        assert!(st.find_hit(HitId::Slider(SliderId::GeneralTrans)).is_some());
+        assert!(!st.cancel_slider_drag(null_mut()), "No drag active initially");
+
+        // Bug #15: ThemeStore preserves original Windows theme backup across repeated applies
+        // and cleans up a newly-created backup on first-apply failure.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "TaskbarStudio.ThemeBackupTest.{}",
+            unsafe { crate::win32::GetCurrentProcessId() }
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let backup = tmp_dir.join("theme-backup.xml");
+        let _ = std::fs::remove_file(&backup);
+        let store = ThemeStore::new(backup.clone());
+
+        assert!(store.apply_simulated_for_test(0x111111, 0x222222, true).is_err());
+        assert!(!store.has_backup(), "Failed first apply must not leave an orphan backup file");
+
+        assert!(store.apply_simulated_for_test(0x111111, 0x222222, false).is_ok());
+        assert!(store.has_backup());
+        assert_eq!(store.backup_accent_for_test().unwrap(), 0x111111);
+
+        // Second apply (and even a failed third apply) must keep original 0x111111 intact!
+        assert!(store.apply_simulated_for_test(0x222222, 0x333333, false).is_ok());
+        assert_eq!(store.backup_accent_for_test().unwrap(), 0x111111);
+        assert!(store.apply_simulated_for_test(0x333333, 0x444444, true).is_err());
+        assert!(store.has_backup(), "Failed subsequent apply must preserve existing original backup");
+        assert_eq!(store.backup_accent_for_test().unwrap(), 0x111111);
+
+        assert!(reg_error_is_missing(2)); // ERROR_FILE_NOT_FOUND
+        assert!(reg_error_is_missing(3)); // ERROR_PATH_NOT_FOUND
+        assert!(!reg_error_is_missing(5)); // ERROR_ACCESS_DENIED
+        assert!(!reg_error_is_missing(234)); // ERROR_MORE_DATA
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

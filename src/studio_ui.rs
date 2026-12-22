@@ -26,10 +26,10 @@ use crate::win32::{
     DispatchMessageW, DrawIconEx, EmptyClipboard, EndPaint, GetClientRect, GetClipboardData,
     GetKeyState, GetMessageW, GetModuleHandleW, GetSystemMetrics, GlobalAlloc, GlobalLock,
     GlobalUnlock, InvalidateRect, KillTimer, LoadCursorW, LoadIconW, MessageBoxW, OpenClipboard,
-    PostQuitMessage, RegisterClassExW, ReleaseCapture, SetCapture, SetClipboardData,
-    SetCursor, SetTimer, ShowWindow, SystemParametersInfoW, TranslateMessage, UpdateWindow,
-    DWORD, HDC, HICON, HWND, LPARAM, LRESULT, MSG, PAINTSTRUCT, RECT,
-    UINT, WNDCLASSEXW, WPARAM,
+    PostMessageW, PostQuitMessage, RegisterClassExW, ReleaseCapture, SetCapture, SetClipboardData,
+    SetCursor, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
+    UpdateWindow, DWORD, HDC, HICON, HWND, LPARAM, LRESULT, MSG, PAINTSTRUCT, RECT, UINT,
+    WNDCLASSEXW, WPARAM,
 };
 
 const SETTINGS_CLASS: &str = "TaskbarStudio.SettingsWnd";
@@ -202,6 +202,7 @@ pub struct StudioState {
     last_color_version: i32,
 
     hits: Vec<HitRegion>,
+    body_clip: Option<RectF>,
     pub icon_rect: RectF,
     theme_store: ThemeStore,
     live_ipc: bool,
@@ -212,6 +213,8 @@ pub struct StudioState {
     pub cleaner_status: String,
     pub cleaner_status_error: bool,
     pending_cleaner_result: Arc<Mutex<Option<(Vec<AppTarget>, Option<CleanResult>)>>>,
+    cleaner_worker: Option<std::thread::JoinHandle<()>>,
+    pending_restart_confirm: bool,
 }
 
 impl StudioState {
@@ -279,6 +282,7 @@ impl StudioState {
             last_polled_color: i64::MIN,
             last_color_version: -1,
             hits: Vec::with_capacity(96),
+            body_clip: None,
             icon_rect: RectF::default(),
             theme_store: ThemeStore::default_store(),
             live_ipc,
@@ -288,6 +292,8 @@ impl StudioState {
             cleaner_status: String::new(),
             cleaner_status_error: false,
             pending_cleaner_result: Arc::new(Mutex::new(None)),
+            cleaner_worker: None,
+            pending_restart_confirm: false,
         };
         if live_ipc {
             st.read_theme();
@@ -439,23 +445,82 @@ impl StudioState {
             }
             let ver = ((color_state >> 24) & 0x7FFF_FFFF) as i32;
             if ver != self.last_color_version && self.live_ipc {
-                self.last_color_version = ver;
-                for i in 0..7 {
-                    let v = read_state(StudioCommand::ReadColorSlot, i as i32);
-                    if v >= 0 { self.surface_colors[i] = v & 0xFFFFFF; }
-                }
-                for i in 0..6 {
-                    let v = read_state(StudioCommand::ReadColorSlot, 10 + i as i32);
-                    if v >= 0 { self.palette_colors[i] = v & 0xFFFFFF; }
-                }
+                self.sync_color_slots_with(ver, |slot| read_state(StudioCommand::ReadColorSlot, slot));
             }
         }
+    }
+
+    /// Reads all 7 surface color slots and 6 palette swatches atomically. If any IPC call times out
+    /// (`< 0`), `last_color_version` does not advance and `last_polled_color` resets so the next poll retries.
+    pub fn sync_color_slots_with<F>(&mut self, ver: i32, mut read_slot: F) -> bool
+    where
+        F: FnMut(i32) -> i32,
+    {
+        let mut new_surfaces = self.surface_colors;
+        let mut new_palette = self.palette_colors;
+        for i in 0..7 {
+            let v = read_slot(i as i32);
+            if v < 0 {
+                self.last_polled_color = i64::MIN;
+                return false;
+            }
+            new_surfaces[i] = v & 0xFFFFFF;
+        }
+        for i in 0..6 {
+            let v = read_slot(10 + i as i32);
+            if v < 0 {
+                self.last_polled_color = i64::MIN;
+                return false;
+            }
+            new_palette[i] = v & 0xFFFFFF;
+        }
+        self.surface_colors = new_surfaces;
+        self.palette_colors = new_palette;
+        self.last_color_version = ver;
+        true
     }
 
     pub fn flush_pending_slider(&mut self) {
         if let Some((cmd, val)) = self.pending_slider_cmd.take() {
             self.send(cmd, val);
         }
+    }
+
+    pub fn cancel_slider_drag(&mut self, hwnd: HWND) -> bool {
+        if self.dragging_slider.take().is_some() {
+            if !hwnd.is_null() {
+                unsafe { KillTimer(hwnd, SLIDER_FLUSH_TIMER_ID); }
+            }
+            self.flush_pending_slider();
+            return true;
+        }
+        false
+    }
+
+    pub fn should_destroy_on_minimize(&self) -> bool {
+        !self.cleaner_busy
+    }
+
+    pub fn join_cleaner_worker(&mut self) {
+        if let Some(handle) = self.cleaner_worker.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn push_hit(&mut self, id: HitId, rect: RectF, enabled: bool, min: i32, max: i32) {
+        let clipped = if let Some(clip) = self.body_clip {
+            let left = rect.left.max(clip.left);
+            let top = rect.top.max(clip.top);
+            let right = rect.right.min(clip.right);
+            let bottom = rect.bottom.min(clip.bottom);
+            if right <= left || bottom <= top {
+                return;
+            }
+            RectF { left, top, right, bottom }
+        } else {
+            rect
+        };
+        self.hits.push(HitRegion { id, rect: clipped, enabled, min, max });
     }
 
     fn preview_color_for(&self, surface: i32, general_preview: i32, surface_draft: Option<(i32, i32)>) -> i32 {
@@ -623,7 +688,18 @@ impl StudioState {
     }
 
     pub fn paint(&mut self, d2d: &mut D2dContext) {
+        let prev_scroll = self.scroll_y;
+        self.paint_pass(d2d);
+        if (self.scroll_y - prev_scroll).abs() > 0.5 {
+            // Content shrank while scrolled down; repaint immediately at the clamped offset
+            // so the user never sees a blank frame or stale off-screen hit regions.
+            self.paint_pass(d2d);
+        }
+    }
+
+    fn paint_pass(&mut self, d2d: &mut D2dContext) {
         self.hits.clear();
+        self.body_clip = None;
         let w = self.client_w;
         let h = self.client_h;
         let editing = self.connected && !self.repairing;
@@ -659,7 +735,9 @@ impl StudioState {
         let body_h = (body_bottom - body_top).max(100.0);
         let cw = w - pad * 2.0;
 
-        d2d.push_clip(RectF::new(0.0, body_top, w, body_h));
+        let clip_rect = RectF::new(0.0, body_top, w, body_h);
+        d2d.push_clip(clip_rect);
+        self.body_clip = Some(clip_rect);
         let mut y = body_top - self.scroll_y;
 
         // --- Preview Card (hidden on Processes tab so the process list gets full room) ---
@@ -684,7 +762,8 @@ impl StudioState {
 
         let content_total = (y + self.scroll_y) - body_top + 8.0;
         self.max_scroll_y = (content_total - body_h).max(0.0);
-        if self.scroll_y > self.max_scroll_y { self.scroll_y = self.max_scroll_y; }
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+        self.body_clip = None;
         d2d.pop_clip();
 
         // --- Floating Color Popup (always on top, never expands layout below viewport!) ---
@@ -954,7 +1033,7 @@ impl StudioState {
             } else {
                 d2d.draw_text(sub, RectF::new(tr.left, sub_y, tr.width(), 17.0), 12.0, false, false, AlignH::Center, true, false, sub_col);
             }
-            self.hits.push(HitRegion { id: HitId::Tab(i), rect: tr, enabled: true, min: 0, max: 0 });
+            self.push_hit(HitId::Tab(i), tr, true, 0, 0);
         }
         y + th
     }
@@ -987,7 +1066,7 @@ impl StudioState {
             let is_hov = self.hovered == Some(HitId::GeneralSwatch(i));
             let border = if is_hov { C_FOCUS } else { ColorF::argb(0x45FFFFFF) };
             d2d.stroke_rounded_rect(sr, 7.0, if is_hov { 1.8 } else { 1.0 }, border);
-            self.hits.push(HitRegion { id: HitId::GeneralSwatch(i), rect: sr, enabled: true, min: 0, max: 0 });
+            self.push_hit(HitId::GeneralSwatch(i), sr, true, 0, 0);
         }
         cy += 38.0;
 
@@ -1049,8 +1128,11 @@ impl StudioState {
         let tb_status = self.taskbar_status_message();
         let show_repair = self.repairing || self.auto_hide;
         let rep_msg = self.repair_result.message();
+        let iw = cw - 36.0;
+        let wrap_checks = iw < 596.0;
 
         let mut h = 194.0;
+        if wrap_checks { h += 30.0; }
         if !tb_status.0.is_empty() { h += 24.0; }
         if show_repair { h += 40.0; }
         if !rep_msg.is_empty() { h += 24.0; }
@@ -1062,7 +1144,6 @@ impl StudioState {
         d2d.stroke_rounded_rect(card, 14.0, 1.0, C_CARD_LINE);
 
         let ix = x + 18.0;
-        let iw = cw - 36.0;
         let mut cy = y + 16.0;
 
         d2d.draw_text("Windows taskbar", RectF::new(ix, cy, 220.0, 24.0), 18.0, true, false, AlignH::Left, true, false, C_INK);
@@ -1077,12 +1158,17 @@ impl StudioState {
         d2d.fill_rect(RectF::new(ix, cy, iw, 1.0), C_DIVIDER);
         cy += 14.0;
 
-        // Taskbar checkboxes row
+        // Taskbar checkboxes row (wrap Auto-hide onto a second line at narrow MinWidth)
         let c1 = RectF::new(ix, cy, 166.0, 24.0);
         let c2 = RectF::new(c1.right + 16.0, cy, 278.0, 24.0);
-        let c3 = RectF::new(c2.right + 16.0, cy, 120.0, 24.0);
         self.draw_checkbox(d2d, c1, "Compact taskbar", self.compact, editing, true, HitId::Check(CheckId::Compact));
         self.draw_checkbox(d2d, c2, "Extend windows under taskbar", self.overlay_taskbar, tb_avail, true, HitId::Check(CheckId::Overlay));
+        let c3 = if wrap_checks {
+            cy += 30.0;
+            RectF::new(ix, cy, 120.0, 24.0)
+        } else {
+            RectF::new(c2.right + 16.0, cy, 120.0, 24.0)
+        };
         self.draw_checkbox(d2d, c3, "Auto-hide", self.auto_hide, tb_avail, false, HitId::Check(CheckId::AutoHide));
         cy += 34.0;
 
@@ -1202,14 +1288,15 @@ impl StudioState {
         let list_count = self.cleaner_targets.len();
         let has_status = !self.cleaner_status.is_empty();
         let list_h = if list_count == 0 { 52.0 } else { list_count as f32 * row_h };
-        let h = 132.0 + if has_status { 26.0 } else { 0.0 } + list_h + 14.0;
+        let iw = cw - 36.0;
+        let wrap_actions = iw < 530.0;
+        let h = 132.0 + if wrap_actions { 40.0 } else { 0.0 } + if has_status { 26.0 } else { 0.0 } + list_h + 14.0;
 
         let card = RectF::new(x, y, cw, h);
         d2d.fill_rounded_rect(card, 14.0, C_CARD);
         d2d.stroke_rounded_rect(card, 14.0, 1.0, C_CARD_LINE);
 
         let ix = x + 18.0;
-        let iw = cw - 36.0;
         let mut cy = y + 16.0;
 
         d2d.draw_text("Background apps & services", RectF::new(ix, cy, 340.0, 24.0), 18.0, true, false, AlignH::Left, true, false, C_INK);
@@ -1233,11 +1320,11 @@ impl StudioState {
             "Pause selected".to_string()
         };
         let gap = if iw < 640.0 { 6.0 } else { 10.0 };
-        let pause_w = if iw < 640.0 { 184.0 } else { 202.0 };
-        let restore_w = if iw < 640.0 { 142.0 } else { 154.0 };
-        let refresh_w = if iw < 640.0 { 74.0 } else { 84.0 };
-        let safe_w = if iw < 640.0 { 78.0 } else { 86.0 };
-        let clear_w = if iw < 640.0 { 56.0 } else { 64.0 };
+        let pause_w = if iw < 640.0 { 176.0 } else { 202.0 };
+        let restore_w = if iw < 640.0 { 138.0 } else { 154.0 };
+        let refresh_w = if iw < 640.0 { 68.0 } else { 84.0 };
+        let safe_w = if iw < 640.0 { 74.0 } else { 86.0 };
+        let clear_w = if iw < 640.0 { 52.0 } else { 64.0 };
 
         let pause_rc = RectF::new(ix, cy, pause_w, 32.0);
         self.draw_button(d2d, pause_rc, &pause_label, true, !self.cleaner_busy && sel_running_count > 0, HitId::CleanerPauseBtn);
@@ -1253,8 +1340,16 @@ impl StudioState {
         let refresh_rc = RectF::new(restore_rc.right + gap, cy, refresh_w, 32.0);
         self.draw_button(d2d, refresh_rc, "Refresh", false, !self.cleaner_busy, HitId::CleanerRefreshBtn);
 
-        let clear_rc = RectF::new(ix + iw - clear_w, cy, clear_w, 32.0);
-        let safe_rc = RectF::new(clear_rc.left - gap - safe_w, cy, safe_w, 32.0);
+        let (safe_rc, clear_rc) = if wrap_actions {
+            cy += 40.0;
+            let sr = RectF::new(ix, cy, safe_w, 32.0);
+            let cr = RectF::new(sr.right + gap, cy, clear_w, 32.0);
+            (sr, cr)
+        } else {
+            let cr = RectF::new(ix + iw - clear_w, cy, clear_w, 32.0);
+            let sr = RectF::new(cr.left - gap - safe_w, cy, safe_w, 32.0);
+            (sr, cr)
+        };
         self.draw_button(d2d, safe_rc, "Safe only", false, !self.cleaner_busy && list_count > 0, HitId::CleanerSelectSafeBtn);
         self.draw_button(d2d, clear_rc, "Clear", false, !self.cleaner_busy && list_count > 0, HitId::CleanerClearBtn);
         cy += 42.0;
@@ -1347,7 +1442,7 @@ impl StudioState {
                 let mem_col = if paused_only { ColorF::rgb(0x83D6AB) } else if mem_mb >= 40 { C_INK } else { C_MUTED };
                 d2d.draw_text(&mem_str, RectF::new(ix + iw - ram_w, cy + 4.0, ram_w - 4.0, 30.0), 13.0, mem_mb >= 40 && !paused_only, true, AlignH::Right, true, false, mem_col);
 
-                self.hits.push(HitRegion { id: hit_id, rect: rr, enabled: cb_enabled, min: 0, max: 0 });
+                self.push_hit(hit_id, rr, cb_enabled, 0, 0);
                 cy += row_h;
                 if idx + 1 < list_count {
                     d2d.fill_rect(RectF::new(ix + 4.0, cy - 2.0, iw - 8.0, 1.0), ColorF::argb(0x18FFFFFF));
@@ -1360,56 +1455,60 @@ impl StudioState {
 
     fn start_cleaner_scan(&mut self, hwnd: HWND) {
         if self.cleaner_busy { return; }
+        self.join_cleaner_worker();
         self.cleaner_busy = true;
         self.cleaner_status = "Scanning background apps and services\u{2026}".into();
         self.cleaner_status_error = false;
         let slot = Arc::clone(&self.pending_cleaner_result);
         let h_raw = hwnd as usize;
-        std::thread::spawn(move || {
+        self.cleaner_worker = Some(std::thread::spawn(move || {
             let targets = cleaner::scan_targets();
             if let Ok(mut g) = slot.lock() { *g = Some((targets, None)); }
             if h_raw != 0 {
-                unsafe { crate::win32::PostMessageW(h_raw as HWND, WM_CLEANER_DONE, 0, 0); }
+                unsafe { PostMessageW(h_raw as HWND, WM_CLEANER_DONE, 0, 0); }
             }
-        });
+        }));
     }
 
     fn start_cleaner_pause(&mut self, hwnd: HWND) {
         if self.cleaner_busy { return; }
+        self.join_cleaner_worker();
         let targets = self.cleaner_targets.clone();
         self.cleaner_busy = true;
         self.cleaner_status = "Pausing selected apps and services\u{2026}".into();
         self.cleaner_status_error = false;
         let slot = Arc::clone(&self.pending_cleaner_result);
         let h_raw = hwnd as usize;
-        std::thread::spawn(move || {
+        self.cleaner_worker = Some(std::thread::spawn(move || {
             let res = cleaner::pause_shown(&targets, h_raw as HWND);
             let refreshed = cleaner::scan_targets();
             if let Ok(mut g) = slot.lock() { *g = Some((refreshed, Some(res))); }
             if h_raw != 0 {
-                unsafe { crate::win32::PostMessageW(h_raw as HWND, WM_CLEANER_DONE, 0, 0); }
+                unsafe { PostMessageW(h_raw as HWND, WM_CLEANER_DONE, 0, 0); }
             }
-        });
+        }));
     }
 
     fn start_cleaner_restore(&mut self, hwnd: HWND) {
         if self.cleaner_busy { return; }
+        self.join_cleaner_worker();
         self.cleaner_busy = true;
         self.cleaner_status = "Restoring paused Windows Services\u{2026}".into();
         self.cleaner_status_error = false;
         let slot = Arc::clone(&self.pending_cleaner_result);
         let h_raw = hwnd as usize;
-        std::thread::spawn(move || {
+        self.cleaner_worker = Some(std::thread::spawn(move || {
             let res = cleaner::restore_paused(h_raw as HWND);
             let refreshed = cleaner::scan_targets();
             if let Ok(mut g) = slot.lock() { *g = Some((refreshed, Some(res))); }
             if h_raw != 0 {
-                unsafe { crate::win32::PostMessageW(h_raw as HWND, WM_CLEANER_DONE, 0, 0); }
+                unsafe { PostMessageW(h_raw as HWND, WM_CLEANER_DONE, 0, 0); }
             }
-        });
+        }));
     }
 
     fn on_cleaner_done(&mut self) {
+        self.join_cleaner_worker();
         self.cleaner_busy = false;
         self.cleaner_loaded = true;
         let Some((targets, res)) = self.pending_cleaner_result.lock().ok().and_then(|mut g| g.take()) else {
@@ -1466,7 +1565,7 @@ impl StudioState {
             d2d.fill_rounded_rect(sr, 6.0, ColorF::rgb(rgb as u32));
             let bcol = if is_match { C_INK } else if is_hov { C_FOCUS } else { ColorF::argb(0x45FFFFFF) };
             d2d.stroke_rounded_rect(sr, 6.0, if is_match || is_hov { 2.0 } else { 1.0 }, bcol);
-            self.hits.push(HitRegion { id: HitId::SurfaceSwatch(surface, i), rect: sr, enabled: available, min: 0, max: 0 });
+            self.push_hit(HitId::SurfaceSwatch(surface, i), sr, available, 0, 0);
         }
 
         let c_link_rc = RectF::new(ix + iw - link_w, cy, link_w, 32.0);
@@ -1484,7 +1583,7 @@ impl StudioState {
             13.0, !follow_c, true, AlignH::Left, true, false,
             if follow_c { C_MUTED } else { C_CUSTOM },
         );
-        self.hits.push(HitRegion { id: HitId::SurfaceColorPill(surface), rect: pill_rc, enabled: available, min: 0, max: 0 });
+        self.push_hit(HitId::SurfaceColorPill(surface), pill_rc, available, 0, 0);
         self.draw_link_toggle(d2d, c_link_rc, follow_c, available, HitId::ColorLink(surface));
 
         cy + 38.0
@@ -1507,7 +1606,7 @@ impl StudioState {
         d2d.stroke_rounded_rect(pr, 10.0, 1.5, C_LINK_DETACHED_LINE);
 
         // Register popup box first so clicks inside don't dismiss; inner widgets come after and win hit-test!
-        self.hits.push(HitRegion { id: HitId::PopupBox, rect: pr, enabled: true, min: 0, max: 0 });
+        self.push_hit(HitId::PopupBox, pr, true, 0, 0);
 
         let ix = px + 14.0;
         let iw = pw - 28.0;
@@ -1560,7 +1659,7 @@ impl StudioState {
         d2d.fill_rounded_rect(r, 8.0, bg_a);
         d2d.stroke_rounded_rect(r, 8.0, 1.0, bd_a);
         d2d.draw_text(text, r, 13.5, true, false, AlignH::Center, true, false, fg_a);
-        self.hits.push(HitRegion { id, rect: r, enabled, min: 0, max: 0 });
+        self.push_hit(id, r, enabled, 0, 0);
     }
 
     fn draw_textbox(&mut self, d2d: &mut D2dContext, r: RectF, text: &str, valid: bool, focused: bool, id: HitId) {
@@ -1569,7 +1668,7 @@ impl StudioState {
         d2d.stroke_rounded_rect(r, 4.0, if focused { 1.5 } else { 1.0 }, bd);
         let shown = if focused { format!("{}|", text) } else { text.to_string() };
         d2d.draw_text(&shown, RectF::new(r.left + 8.0, r.top, r.width() - 12.0, r.height()), 14.0, false, true, AlignH::Left, true, false, C_INK);
-        self.hits.push(HitRegion { id, rect: r, enabled: true, min: 0, max: 0 });
+        self.push_hit(id, r, true, 0, 0);
     }
 
     fn draw_checkbox(&mut self, d2d: &mut D2dContext, r: RectF, label: &str, checked: bool, enabled: bool, semibold: bool, id: HitId) {
@@ -1588,7 +1687,7 @@ impl StudioState {
         }
         let mut ink = C_INK; ink.a *= alpha;
         d2d.draw_text(label, RectF::new(box_rc.right + 8.0, r.top, r.width() - 24.0, r.height()), 14.0, semibold, false, AlignH::Left, true, false, ink);
-        self.hits.push(HitRegion { id, rect: r, enabled, min: 0, max: 0 });
+        self.push_hit(id, r, enabled, 0, 0);
     }
 
     fn draw_slider(&mut self, d2d: &mut D2dContext, r: RectF, val: i32, min: i32, max: i32, enabled: bool, accent: ColorF, id: SliderId) {
@@ -1610,7 +1709,7 @@ impl StudioState {
             d2d.fill_rounded_rect(RectF::new(track_l, cy - 2.0, tx - track_l, 4.0), 2.0, fill);
         }
         d2d.fill_rounded_rect(RectF::new(tx - 7.0, cy - 9.0, 14.0, 18.0), 6.0, thumb);
-        self.hits.push(HitRegion { id: HitId::Slider(id), rect: r, enabled, min, max });
+        self.push_hit(HitId::Slider(id), r, enabled, min, max);
     }
 
     fn draw_link_toggle(&mut self, d2d: &mut D2dContext, r: RectF, linked: bool, enabled: bool, id: HitId) {
@@ -1622,7 +1721,7 @@ impl StudioState {
         d2d.fill_rounded_rect(r, 8.0, bg);
         d2d.stroke_rounded_rect(r, 8.0, 1.0, bd);
         d2d.draw_chain_icon(r.left + r.width() * 0.5, r.top + r.height() * 0.5, 18.0, linked, 1.7, glyph);
-        self.hits.push(HitRegion { id, rect: r, enabled, min: 0, max: 0 });
+        self.push_hit(id, r, enabled, 0, 0);
     }
 
     fn split_status_message(&self) -> &'static str {
@@ -1797,10 +1896,11 @@ impl StudioState {
             HitId::RepairBtn => {
                 let restart = self.repair_result == RepairResult::NeedsRestart;
                 if restart && !hwnd.is_null() {
-                    let msg = utf16("Restarting Windows Explorer briefly reloads the desktop and taskbar. Finish any file transfers and close File Explorer windows first.");
-                    let cap = utf16("Restart Windows Explorer?");
-                    let ans = unsafe { MessageBoxW(hwnd, msg.as_ptr(), cap.as_ptr(), 0x0000_0001 | 0x0000_0030 | 0x0000_0100) }; // OKCANCEL | ICONWARNING | DEFBUTTON2
-                    if ans != 1 { return false; }
+                    // Defer MessageBoxW until after DispatchMessageW returns so no &mut SettingsWindow
+                    // reference stays alive across the nested modal dialog loop.
+                    self.pending_restart_confirm = true;
+                    unsafe { PostMessageW(hwnd, 0, 0, 0); }
+                    return true;
                 }
                 self.send(StudioCommand::RepairAutoHide, if restart { 1 } else { 0 });
             }
@@ -1983,6 +2083,11 @@ impl StudioState {
     pub fn is_hit_enabled(&self, id: HitId) -> bool {
         self.hits.iter().find(|h| h.id == id).map_or(false, |h| h.enabled)
     }
+
+    #[cfg(test)]
+    pub fn hit_test_id(&self, x: f32, y: f32) -> Option<HitId> {
+        self.hit_test(x, y).map(|h| h.id)
+    }
 }
 
 fn read_clipboard_text(hwnd: HWND) -> Option<String> {
@@ -2079,9 +2184,12 @@ impl SettingsWindow {
                 0
             }
             0x0005 => {
-                // WM_SIZE: SIZE_MINIMIZED (1) closes settings window to free 100% UI memory!
+                // WM_SIZE: SIZE_MINIMIZED (1) closes settings window to free 100% UI memory,
+                // unless an async cleaner pause/restore/scan worker is currently running.
                 if wp == 1 {
-                    DestroyWindow(hwnd);
+                    if self.state.should_destroy_on_minimize() {
+                        DestroyWindow(hwnd);
+                    }
                     return 0;
                 }
                 InvalidateRect(hwnd, null(), 0);
@@ -2097,9 +2205,18 @@ impl SettingsWindow {
                 0
             }
             0x02E0 => {
-                // WM_DPICHANGED
+                // WM_DPICHANGED: adopt new DPI and move/resize to Windows' suggested rect.
                 let new_dpi = (wp & 0xFFFF) as f32;
                 if new_dpi >= 96.0 { self.state.dpi = new_dpi; }
+                let suggested = lp as *const RECT;
+                if !suggested.is_null() {
+                    let r = *suggested;
+                    SetWindowPos(
+                        hwnd, null_mut(),
+                        r.left, r.top, r.right - r.left, r.bottom - r.top,
+                        0x0004 | 0x0010, // SWP_NOZORDER | SWP_NOACTIVATE
+                    );
+                }
                 InvalidateRect(hwnd, null(), 0);
                 0
             }
@@ -2165,10 +2282,18 @@ impl SettingsWindow {
                 0
             }
             0x0202 => {
-                if self.state.dragging_slider.take().is_some() {
+                if self.state.cancel_slider_drag(hwnd) {
                     ReleaseCapture();
-                    KillTimer(hwnd, SLIDER_FLUSH_TIMER_ID);
-                    self.state.flush_pending_slider();
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            0x0215 | 0x001F => {
+                // WM_CAPTURECHANGED / WM_CANCELMODE: release stuck slider drag if Alt+Tab/UAC steals capture.
+                if msg == 0x001F && self.state.dragging_slider.is_some() {
+                    ReleaseCapture();
+                }
+                if self.state.cancel_slider_drag(hwnd) {
                     InvalidateRect(hwnd, null(), 0);
                 }
                 0
@@ -2299,21 +2424,23 @@ pub fn run_settings() -> i32 {
         owns_icon,
     };
     sw.state.dpi = dpi;
-    ACTIVE_SETTINGS.with(|c| c.set(&mut sw as *mut SettingsWindow));
+    let sw_ptr: *mut SettingsWindow = &mut sw;
+    ACTIVE_SETTINGS.with(|c| c.set(sw_ptr));
 
     const WS_OVERLAPPEDWINDOW: DWORD = 0x00CF_0000;
-    sw.hwnd = unsafe {
+    let hwnd = unsafe {
         CreateWindowExW(
             0, cls_w.as_ptr(), title_w.as_ptr(), WS_OVERLAPPEDWINDOW,
             x, y, win_w, win_h, null_mut(), null_mut(), module, null_mut(),
         )
     };
-    if !sw.hwnd.is_null() {
-        enable_dark_caption(sw.hwnd);
+    unsafe { (*sw_ptr).hwnd = hwnd; }
+    if !hwnd.is_null() {
+        enable_dark_caption(hwnd);
         unsafe {
-            ShowWindow(sw.hwnd, 5);
-            UpdateWindow(sw.hwnd);
-            SetTimer(sw.hwnd, POLL_TIMER_ID, 500, null());
+            ShowWindow(hwnd, 5);
+            UpdateWindow(hwnd);
+            SetTimer(hwnd, POLL_TIMER_ID, 500, null());
         }
         post_command(StudioCommand::SettingsReady, 0);
         trim_process_memory();
@@ -2324,10 +2451,32 @@ pub fn run_settings() -> i32 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            let ask_restart = unsafe {
+                let s = &mut *sw_ptr;
+                if s.state.pending_restart_confirm {
+                    s.state.pending_restart_confirm = false;
+                    Some(s.hwnd)
+                } else {
+                    None
+                }
+            };
+            if let Some(owner) = ask_restart {
+                // Zero &mut SettingsWindow borrows are live while MessageBoxW pumps messages.
+                let text = utf16("Restarting Windows Explorer briefly reloads the desktop and taskbar. Finish any file transfers and close File Explorer windows first.");
+                let cap = utf16("Restart Windows Explorer?");
+                let ans = unsafe { MessageBoxW(owner, text.as_ptr(), cap.as_ptr(), 0x0000_0001 | 0x0000_0030 | 0x0000_0100) };
+                if ans == 1 {
+                    unsafe {
+                        (*sw_ptr).state.send(StudioCommand::RepairAutoHide, 1);
+                        InvalidateRect(owner, null(), 0);
+                    }
+                }
+            }
         }
     }
 
     ACTIVE_SETTINGS.with(|c| c.set(null_mut()));
+    sw.state.join_cleaner_worker();
     if sw.owns_icon && !sw.icon.is_null() { unsafe { DestroyIcon(sw.icon); } }
     0
 }
