@@ -671,10 +671,13 @@ impl OpenApps {
 }
 
 pub fn scan_targets() -> Vec<AppTarget> {
+    scan_targets_from(&enumerate_processes())
+}
+
+fn scan_targets_from(procs: &HashMap<u32, ProcInfo>) -> Vec<AppTarget> {
     let prefs = load_selection_prefs();
-    let procs = enumerate_processes();
     let services = enumerate_running_services();
-    let open = OpenApps::find(&collect_open_window_pids(), &procs);
+    let open = OpenApps::find(&collect_open_window_pids(), procs);
     let paused = load_paused_services();
     let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string()).to_ascii_lowercase();
 
@@ -697,7 +700,7 @@ pub fn scan_targets() -> Vec<AppTarget> {
             (id, disp, "3rd-party service".to_string(), SafetyTier::Caution)
         };
         // Online games can depend on the launcher's service (anti-cheat, for example).
-        if GAME_LAUNCHERS.contains(&id.as_str()) && open.has_suite_open(&id, &procs) { continue; }
+        if GAME_LAUNCHERS.contains(&id.as_str()) && open.has_suite_open(&id, procs) { continue; }
 
         let default_sel = safety == SafetyTier::Safe;
         let selected = prefs.get(&id).copied().unwrap_or(default_sel);
@@ -728,7 +731,7 @@ pub fn scan_targets() -> Vec<AppTarget> {
     // Also attach background msedgewebview2 GPU/renderer trees to their parent suite (e.g. SearchHost,
     // Spotify, Widgets) or to "Background WebViews" if their parent app already exited (orphaned VRAM!).
     for p in procs.values() {
-        if service_pids.contains(&p.pid) || open.pids.contains(&p.pid) || open.has_open_ancestor(p.pid, &procs) {
+        if service_pids.contains(&p.pid) || open.pids.contains(&p.pid) || open.has_open_ancestor(p.pid, procs) {
             continue;
         }
         let exe_l = exe_stem(&p.exe_name);
@@ -919,6 +922,7 @@ pub fn plan_closures(roots: &[u32], procs: &HashMap<u32, ProcInfo>, open: &OpenA
 
 /// Opens a process for closing, unless its ID now belongs to a different program.
 fn open_for_closing(pid: u32, created: u64) -> Option<HANDLE> {
+    if created == 0 { return None; }
     let access = PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFO;
     let h = unsafe { OpenProcess(access, 0, pid) };
     if h.is_null() { return None; }
@@ -927,10 +931,9 @@ fn open_for_closing(pid: u32, created: u64) -> Option<HANDLE> {
     None
 }
 
-fn close_user_pids_gracefully(pids: &[u32]) -> u32 {
+fn close_user_pids_gracefully(pids: &[u32], procs: &HashMap<u32, ProcInfo>) -> u32 {
     if pids.is_empty() { return 0; }
-    let procs = enumerate_processes();
-    let plan = plan_closures(pids, &procs, &OpenApps::find(&collect_open_window_pids(), &procs));
+    let plan = plan_closures(pids, procs, &OpenApps::find(&collect_open_window_pids(), procs));
     // Holding a handle keeps Windows from reusing the process ID until we are done.
     let targets: Vec<(u32, HANDLE)> = plan
         .iter()
@@ -941,7 +944,8 @@ fn close_user_pids_gracefully(pids: &[u32]) -> u32 {
     unsafe extern "system" fn post_close_cb(hwnd: HWND, param: LPARAM) -> BOOL {
         let set = &*(param as *const HashSet<u32>);
         let pid = get_window_pid(hwnd);
-        if set.contains(&pid) {
+        // A window may have opened after planning. Only ask hidden tray windows to close.
+        if set.contains(&pid) && IsWindowVisible(hwnd) == 0 {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
         }
         1
@@ -957,8 +961,8 @@ fn close_user_pids_gracefully(pids: &[u32]) -> u32 {
 
     // Anything that has a window by now is asking the user something (a save prompt, say) or was
     // just opened, so it no longer qualifies.
-    let open_now = OpenApps::find(&collect_open_window_pids(), &procs);
-    let still_idle: HashSet<u32> = plan_closures(&plan, &procs, &open_now).into_iter().collect();
+    let open_now = OpenApps::find(&collect_open_window_pids(), procs);
+    let still_idle: HashSet<u32> = plan_closures(&plan, procs, &open_now).into_iter().collect();
     let mut closed = 0u32;
     for &(pid, h) in &targets {
         if has_exited(h) || (still_idle.contains(&pid) && unsafe { TerminateProcess(h, 0) } != 0) {
@@ -1050,10 +1054,18 @@ pub fn apply_shown_selection(shown: &[AppTarget], mut fresh: Vec<AppTarget>) -> 
 /// Pauses the rows ticked in Settings. That list can be hours old, so it only says what to
 /// pause; which processes to close comes from a new scan.
 pub fn pause_shown(shown: &[AppTarget], hwnd_owner: HWND) -> CleanResult {
-    pause_selected(&apply_shown_selection(shown, scan_targets()), hwnd_owner)
+    let procs = enumerate_processes();
+    let targets = apply_shown_selection(shown, scan_targets_from(&procs));
+    pause_selected(&targets, &procs, hwnd_owner)
 }
 
-pub fn pause_selected(targets: &[AppTarget], hwnd_owner: HWND) -> CleanResult {
+pub fn pause_saved_selection(hwnd_owner: HWND) -> CleanResult {
+    let procs = enumerate_processes();
+    let targets = scan_targets_from(&procs);
+    pause_selected(&targets, &procs, hwnd_owner)
+}
+
+fn pause_selected(targets: &[AppTarget], procs: &HashMap<u32, ProcInfo>, hwnd_owner: HWND) -> CleanResult {
     let mut still_working = false;
     let mut pids = Vec::new();
     let mut services = Vec::new();
@@ -1075,7 +1087,7 @@ pub fn pause_selected(targets: &[AppTarget], hwnd_owner: HWND) -> CleanResult {
         return out;
     }
 
-    out.closed_procs = close_user_pids_gracefully(&pids);
+    out.closed_procs = close_user_pids_gracefully(&pids, procs);
 
     if !services.is_empty() {
         let mut plan = String::from("stop\n");

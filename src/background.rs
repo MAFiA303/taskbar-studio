@@ -184,8 +184,7 @@ impl BackgroundStudio {
         } else if sel == 4 {
             let owner = self.window as usize;
             std::thread::spawn(move || {
-                let targets = cleaner::scan_targets();
-                let _ = cleaner::pause_selected(&targets, owner as HWND);
+                let _ = cleaner::pause_saved_selection(owner as HWND);
                 trim_process_memory();
             });
         } else if sel == 5 {

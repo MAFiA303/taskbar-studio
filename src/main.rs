@@ -643,6 +643,24 @@ mod tests {
     }
 
     #[test]
+    fn pause_keeps_process_identity_and_leaves_open_windows_alone() {
+        let source = include_str!("cleaner.rs");
+        let callback = source.split_once("fn post_close_cb(").unwrap().1
+            .split_once("EnumWindows(post_close_cb").unwrap().0;
+        assert!(callback.contains("IsWindowVisible(hwnd) == 0"));
+        let closing = source.split_once("fn close_user_pids_gracefully(").unwrap().1
+            .split_once("enum ServiceOpError").unwrap().0;
+        assert!(!closing.contains("enumerate_processes()"),
+            "the close step must use the process identities from target selection");
+        for entry in ["pause_shown", "pause_saved_selection"] {
+            let body = source.split_once(&format!("fn {entry}(")).unwrap().1
+                .split_once("\n}").unwrap().0;
+            assert!(body.contains("scan_targets_from(&procs)"));
+            assert!(body.contains("pause_selected(&targets, &procs, hwnd_owner)"));
+        }
+    }
+
+    #[test]
     fn pause_uses_a_fresh_scan_but_only_the_rows_the_user_ticked() {
         use crate::cleaner::{apply_shown_selection, AppTarget, SafetyTier};
         let row = |id: &str, selected: bool, pids: &[u32]| AppTarget {
