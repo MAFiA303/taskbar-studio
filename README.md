@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/MAFiA303/taskbar-studio/releases/latest/download/Taskbar.Studio.exe"><b>Download <code>Taskbar.Studio.exe</code></b></a> · ~710 KB portable binary · No installer or admin rights required
+  <a href="https://github.com/MAFiA303/taskbar-studio/releases/latest/download/Taskbar.Studio.exe"><b>Download <code>Taskbar.Studio.exe</code></b></a> · ~720 KB portable binary · No installer or admin rights required
 </p>
 
 <table>
