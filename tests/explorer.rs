@@ -684,6 +684,16 @@ fn apply_to_target_never_holds_engine_lock_during_com_release() {
         releases: AtomicU32,
         lock_acquired_in_release: AtomicU32,
     }
+    unsafe extern "system" fn probe_qi(ptr: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> i32 {
+        let g = *iid;
+        if g == IID_IUIELEMENT || g == IID_ISHAPE || g == IID_IINSPECTABLE {
+            *out = ptr;
+            S_OK
+        } else {
+            *out = null_mut();
+            E_NOINTERFACE
+        }
+    }
     unsafe extern "system" fn probe_add_ref(_: *mut c_void) -> u32 { 2 }
     unsafe extern "system" fn probe_release(ptr: *mut c_void) -> u32 {
         let obj = &*(ptr as *const LockProbingObj);
@@ -694,6 +704,10 @@ fn apply_to_target_never_holds_engine_lock_during_com_release() {
             obj.lock_acquired_in_release.fetch_add(1, Ordering::AcqRel);
         }
         1
+    }
+    unsafe extern "system" fn probe_resolve(ptr: *mut c_void, _: *const GUID, out: *mut *mut c_void) -> i32 {
+        *out = ptr;
+        S_OK
     }
     unsafe extern "system" fn probe_put_brush(_: *mut c_void, _: *mut c_void) -> i32 { S_OK }
     unsafe extern "system" fn probe_get_brush(_: *mut c_void, out: *mut *mut c_void) -> i32 {
@@ -707,8 +721,10 @@ fn apply_to_target_never_holds_engine_lock_during_com_release() {
     }
 
     let mut vtbl: [*const c_void; 16] = [null(); 16];
+    vtbl[0] = probe_qi as *const c_void;
     vtbl[1] = probe_add_ref as *const c_void;
     vtbl[2] = probe_release as *const c_void;
+    vtbl[3] = probe_resolve as *const c_void;
     vtbl[6] = probe_get_brush as *const c_void;
     vtbl[7] = probe_put_brush as *const c_void;
     vtbl[9] = probe_get_opacity as *const c_void;
@@ -739,8 +755,7 @@ fn apply_to_target_never_holds_engine_lock_during_com_release() {
             handle: 77,
             kind: TARGET_KIND_FILL,
             brush_iface_kind: BRUSH_IFACE_SHAPE,
-            ui_element: (&mut fake_ui as *mut LockProbingObj).cast(),
-            brush_iface: (&mut fake_ui as *mut LockProbingObj).cast(),
+            weak_ref: (&mut fake_ui as *mut LockProbingObj).cast(),
             original_fill: (&mut fake_orig_fill as *mut LockProbingObj).cast(),
             applied_brush: (&mut fake_old_brush as *mut LockProbingObj).cast(),
             had_local_fill: true,
@@ -828,5 +843,393 @@ fn dll_can_unload_now_blocks_while_callbacks_hooks_or_workers_active() {
     assert!(
         src.contains("unsafe fn mark_start_layout_locked(") && !src.contains("unsafe fn mark_start_layout(&self)"),
         "mark_start_layout must only read self.update_event while engine.lock is held"
+    );
+}
+
+#[test]
+fn promote_matched_target_holds_no_strong_ref_to_xaml_elements_and_retires_dead_targets() {
+    // Regression test for SystemSettings.exe 0xc000027b (E_INVALIDARG) crash when navigating
+    // to Personalization -> Background / changing wallpaper:
+    // Holding strong COM refs (ui_element/dep_obj/brush_iface) to PaneRoot inside SplitView's
+    // ControlTemplate pinned the detached template tree alive during CFrameworkElement::ApplyTemplate,
+    // leaving PaneContentGrid associated with the old Border so the new template's TemplateBinding
+    // failed with E_INVALIDARG.
+    const TEST_IID_IINSPECTABLE: GUID = GUID {
+        data1: 0xAF86E2E0, data2: 0xB12D, data3: 0x4C6A,
+        data4: [0x9C, 0x5A, 0xD7, 0xAA, 0x65, 0x10, 0x1E, 0x90],
+    };
+    const TEST_IID_IWEAKREFERENCESOURCE: GUID = GUID {
+        data1: 0x00000038, data2: 0x0000, data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+
+    #[repr(C)]
+    struct ComFace {
+        vtable: *const *const c_void,
+        owner: *mut FakeElement,
+    }
+    #[repr(C)]
+    struct FakeWeak {
+        vtable: *const *const c_void,
+        owner: *mut FakeElement,
+        weak_refs: AtomicU32,
+    }
+    struct FakeElement {
+        insp: ComFace,
+        ui: ComFace,
+        dep: ComFace,
+        panel: ComFace,
+        weak_src: ComFace,
+        weak: FakeWeak,
+        strong_refs: AtomicU32,
+        get_bg_calls: AtomicU32,
+        put_bg_calls: AtomicU32,
+    }
+    #[repr(C)]
+    struct FakeDiag {
+        vtable: *const *const c_void,
+        elem: *mut FakeElement,
+    }
+
+    unsafe extern "system" fn elem_qi(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> i32 {
+        let face = &*(this as *const ComFace);
+        let elem = &mut *face.owner;
+        let g = *iid;
+        let ptr: *mut c_void = if g == IID_IUNKNOWN || g == TEST_IID_IINSPECTABLE {
+            (&mut elem.insp as *mut ComFace).cast()
+        } else if g == IID_IUIELEMENT {
+            (&mut elem.ui as *mut ComFace).cast()
+        } else if g == IID_IDEPENDENCYOBJECT {
+            (&mut elem.dep as *mut ComFace).cast()
+        } else if g == IID_IPANEL {
+            (&mut elem.panel as *mut ComFace).cast()
+        } else if g == TEST_IID_IWEAKREFERENCESOURCE {
+            (&mut elem.weak_src as *mut ComFace).cast()
+        } else {
+            *out = null_mut();
+            return E_NOINTERFACE;
+        };
+        elem.strong_refs.fetch_add(1, Ordering::AcqRel);
+        *out = ptr;
+        S_OK
+    }
+    unsafe extern "system" fn elem_add_ref(this: *mut c_void) -> u32 {
+        let face = &*(this as *const ComFace);
+        (*face.owner).strong_refs.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    unsafe extern "system" fn elem_release(this: *mut c_void) -> u32 {
+        let face = &*(this as *const ComFace);
+        (*face.owner).strong_refs.fetch_sub(1, Ordering::AcqRel) - 1
+    }
+    unsafe extern "system" fn dep_get_disp(_: *mut c_void, out: *mut *mut c_void) -> i32 {
+        *out = null_mut();
+        S_OK
+    }
+    unsafe extern "system" fn panel_get_bg(this: *mut c_void, out: *mut *mut c_void) -> i32 {
+        let face = &*(this as *const ComFace);
+        assert!((*face.owner).strong_refs.load(Ordering::Acquire) > 0, "accessed destroyed XAML element!");
+        (*face.owner).get_bg_calls.fetch_add(1, Ordering::AcqRel);
+        *out = null_mut();
+        S_OK
+    }
+    unsafe extern "system" fn panel_put_bg(this: *mut c_void, _: *mut c_void) -> i32 {
+        let face = &*(this as *const ComFace);
+        assert!((*face.owner).strong_refs.load(Ordering::Acquire) > 0, "mutated destroyed XAML element!");
+        (*face.owner).put_bg_calls.fetch_add(1, Ordering::AcqRel);
+        S_OK
+    }
+    unsafe extern "system" fn ui_get_op(_: *mut c_void, out: *mut f64) -> i32 { *out = 1.0; S_OK }
+    unsafe extern "system" fn ui_put_op(_: *mut c_void, _: f64) -> i32 { S_OK }
+    unsafe extern "system" fn weak_src_get(this: *mut c_void, out: *mut *mut c_void) -> i32 {
+        let face = &*(this as *const ComFace);
+        let elem = &mut *face.owner;
+        elem.weak.weak_refs.fetch_add(1, Ordering::AcqRel);
+        *out = (&mut elem.weak as *mut FakeWeak).cast();
+        S_OK
+    }
+    unsafe extern "system" fn weak_add_ref(this: *mut c_void) -> u32 {
+        (*(this as *const FakeWeak)).weak_refs.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    unsafe extern "system" fn weak_release(this: *mut c_void) -> u32 {
+        (*(this as *const FakeWeak)).weak_refs.fetch_sub(1, Ordering::AcqRel) - 1
+    }
+    unsafe extern "system" fn weak_resolve(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> i32 {
+        let w = &*(this as *const FakeWeak);
+        let elem = &mut *w.owner;
+        if elem.strong_refs.load(Ordering::Acquire) == 0 {
+            *out = null_mut();
+            return S_OK;
+        }
+        elem_qi((&mut elem.insp as *mut ComFace).cast(), iid, out)
+    }
+    unsafe extern "system" fn diag_get_insp(this: *mut c_void, _: u64, out: *mut *mut c_void) -> i32 {
+        let d = &*(this as *const FakeDiag);
+        let elem = &mut *d.elem;
+        elem.strong_refs.fetch_add(1, Ordering::AcqRel);
+        *out = (&mut elem.insp as *mut ComFace).cast();
+        S_OK
+    }
+
+    let mut base_vtbl: [*const c_void; 16] = [null(); 16];
+    base_vtbl[0] = elem_qi as *const c_void;
+    base_vtbl[1] = elem_add_ref as *const c_void;
+    base_vtbl[2] = elem_release as *const c_void;
+
+    let mut ui_vtbl = base_vtbl;
+    ui_vtbl[9] = ui_get_op as *const c_void;
+    ui_vtbl[10] = ui_put_op as *const c_void;
+
+    let mut dep_vtbl = base_vtbl;
+    dep_vtbl[11] = dep_get_disp as *const c_void;
+
+    let mut panel_vtbl = base_vtbl;
+    panel_vtbl[7] = panel_get_bg as *const c_void;
+    panel_vtbl[8] = panel_put_bg as *const c_void;
+
+    let mut weak_src_vtbl = base_vtbl;
+    weak_src_vtbl[3] = weak_src_get as *const c_void;
+
+    let mut weak_vtbl: [*const c_void; 4] = [null(); 4];
+    weak_vtbl[1] = weak_add_ref as *const c_void;
+    weak_vtbl[2] = weak_release as *const c_void;
+    weak_vtbl[3] = weak_resolve as *const c_void;
+
+    let mut diag_vtbl: [*const c_void; 8] = [null(); 8];
+    diag_vtbl[6] = diag_get_insp as *const c_void;
+
+    unsafe {
+        let mut elem = Box::new(FakeElement {
+            insp: ComFace { vtable: base_vtbl.as_ptr(), owner: null_mut() },
+            ui: ComFace { vtable: ui_vtbl.as_ptr(), owner: null_mut() },
+            dep: ComFace { vtable: dep_vtbl.as_ptr(), owner: null_mut() },
+            panel: ComFace { vtable: panel_vtbl.as_ptr(), owner: null_mut() },
+            weak_src: ComFace { vtable: weak_src_vtbl.as_ptr(), owner: null_mut() },
+            weak: FakeWeak { vtable: weak_vtbl.as_ptr(), owner: null_mut(), weak_refs: AtomicU32::new(0) },
+            strong_refs: AtomicU32::new(1), // Simulated visual tree owner holds the sole strong ref.
+            get_bg_calls: AtomicU32::new(0),
+            put_bg_calls: AtomicU32::new(0),
+        });
+        let owner_ptr: *mut FakeElement = &mut *elem;
+        elem.insp.owner = owner_ptr;
+        elem.ui.owner = owner_ptr;
+        elem.dep.owner = owner_ptr;
+        elem.panel.owner = owner_ptr;
+        elem.weak_src.owner = owner_ptr;
+        elem.weak.owner = owner_ptr;
+
+        let mut diag = FakeDiag { vtable: diag_vtbl.as_ptr(), elem: owner_ptr };
+        let mut engine: TapEngine = zeroed();
+        engine.host_kind = HOST_SYSTEM_SETTINGS;
+
+        let mut settings = BackdropSettings::default_native();
+        settings.shell_settings_enabled = true;
+
+        assert!(engine.promote_matched_target((&mut diag as *mut FakeDiag).cast(), 42, TARGET_KIND_SHELL_CLEAR, settings));
+
+        // CRITICAL: TapEngine MUST NOT hold any strong COM reference to the promoted XAML element,
+        // otherwise SplitView::ApplyTemplate cannot synchronously destroy the old PaneRoot.
+        assert_eq!(
+            elem.strong_refs.load(Ordering::Acquire),
+            1,
+            "promote_matched_target must hold only an IWeakReference, never strong COM refs to XAML elements"
+        );
+        assert!(elem.weak.weak_refs.load(Ordering::Acquire) >= 1);
+
+        // Applying while element is alive resolves transiently and releases all strong refs before returning.
+        engine.apply_to_target_on_ui_thread(42, settings);
+        assert_eq!(
+            elem.strong_refs.load(Ordering::Acquire),
+            1,
+            "apply_to_target_on_ui_thread must release all resolved strong COM refs before returning"
+        );
+        assert!(elem.get_bg_calls.load(Ordering::Acquire) >= 1);
+
+        // Simulate SplitView::ApplyTemplate detaching and synchronously destroying old PaneRoot
+        // BEFORE OnVisualTreeChange(Remove) arrives.
+        elem.strong_refs.store(0, Ordering::Release);
+        let prev_calls = elem.get_bg_calls.load(Ordering::Acquire);
+        engine.apply_to_target_on_ui_thread(42, settings);
+        assert_eq!(elem.get_bg_calls.load(Ordering::Acquire), prev_calls);
+        assert!(!engine.targets[0].active, "dead weak-ref target must be retired automatically");
+        assert_eq!(elem.weak.weak_refs.load(Ordering::Acquire), 0, "retired target must release its IWeakReference");
+    }
+}
+
+#[test]
+fn settings_host_skips_advise_visual_tree_and_classifies_shell_skeleton() {
+    // SystemSettings MUST NOT call AdviseVisualTreeChange because Windows.UI.Xaml's
+    // Diagnostics::RuntimeObjectCache pins every visual tree element strongly, causing
+    // SplitView::ApplyTemplate (PaneRoot) to crash with E_INVALIDARG (0xc000027b).
+    assert!(should_advise_visual_tree(HOST_EXPLORER));
+    assert!(should_advise_visual_tree(HOST_START_MENU));
+    assert!(!should_advise_visual_tree(HOST_FOLDERS));
+    assert!(!should_advise_visual_tree(HOST_SYSTEM_SETTINGS));
+
+    let w = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
+    unsafe {
+        assert_eq!(
+            settings_element_kind(w("Windows.UI.Xaml.Controls.Border").as_ptr(), w("").as_ptr(), true),
+            TARGET_KIND_SHELL_BACKDROP
+        );
+        assert_eq!(
+            settings_element_kind(w("Windows.UI.Xaml.Controls.Border").as_ptr(), w("").as_ptr(), false),
+            0
+        );
+        assert_eq!(
+            settings_element_kind(w("Windows.UI.Xaml.Controls.Border").as_ptr(), w("Named").as_ptr(), true),
+            0
+        );
+        assert_eq!(
+            settings_element_kind(w("Windows.UI.Xaml.Controls.Page").as_ptr(), w("").as_ptr(), false),
+            TARGET_KIND_SHELL_CLEAR
+        );
+        assert_eq!(
+            settings_element_kind(w("SystemSettings.View.PersonalizationBackgroundPage").as_ptr(), w("").as_ptr(), false),
+            TARGET_KIND_SHELL_CLEAR
+        );
+        assert_eq!(
+            settings_element_kind(w("Windows.UI.Xaml.Controls.Grid").as_ptr(), w("PaneRoot").as_ptr(), false),
+            TARGET_KIND_SHELL_CLEAR
+        );
+        assert_eq!(
+            settings_element_kind(w("Windows.UI.Xaml.Controls.Grid").as_ptr(), w("SettingsPageBackground").as_ptr(), false),
+            TARGET_KIND_SHELL_CLEAR
+        );
+        assert_eq!(
+            settings_element_kind(w("Windows.UI.Xaml.Controls.Grid").as_ptr(), w("SettingsPageBackground2").as_ptr(), false),
+            TARGET_KIND_SHELL_CLEAR
+        );
+        assert_eq!(
+            settings_element_kind(w("Windows.UI.Xaml.Controls.Grid").as_ptr(), w("RootGrid").as_ptr(), false),
+            0
+        );
+
+        // Container skeleton types descend; leaf widgets and list items are pruned.
+        for container in [
+            "Windows.UI.Xaml.Controls.Frame",
+            "Windows.UI.Xaml.Controls.ContentPresenter",
+            "Windows.UI.Xaml.Controls.Page",
+            "Windows.UI.Xaml.Controls.Grid",
+            "Windows.UI.Xaml.Controls.Border",
+            "Windows.UI.Xaml.Controls.SplitView",
+            "Windows.UI.Xaml.Controls.NavigationView",
+            "Windows.UI.Xaml.Controls.ContentControl",
+            "Windows.UI.Xaml.Controls.ScrollViewer",
+        ] {
+            assert!(settings_should_descend(w(container).as_ptr()), "must descend into {container}");
+        }
+        for leaf in [
+            "Windows.UI.Xaml.Controls.TextBlock",
+            "Windows.UI.Xaml.Controls.Image",
+            "Windows.UI.Xaml.Controls.Button",
+            "Windows.UI.Xaml.Controls.ComboBox",
+            "Windows.UI.Xaml.Controls.ListView",
+            "Windows.UI.Xaml.Controls.NavigationViewItem",
+            "Windows.UI.Xaml.Shapes.Rectangle",
+            "Windows.UI.Xaml.Controls.FontIcon",
+            "Windows.UI.Xaml.Controls.Primitives.ScrollBar",
+        ] {
+            assert!(!settings_should_descend(w(leaf).as_ptr()), "should prune leaf {leaf}");
+        }
+    }
+}
+
+#[test]
+fn settings_host_releases_xaml_diagnostics_immediately_while_keeping_dispatcher() {
+    // Regression test for SystemSettings.exe 0xc000027b (E_INVALIDARG) crash when
+    // navigating to Personalization -> Background or changing wallpaper:
+    // DebugTool::CreateDiagnostics sets RuntimeEnabledFeatureDetector::SetFeatureOverride(5, true)
+    // and only ~XamlDiagnostics() resets it to false. Retaining any COM reference to punk_site
+    // (site/xaml_diag/vts) keeps XamlDiagnostics alive forever and crashes SplitView::ApplyTemplate.
+    #[repr(C)]
+    struct FakeDisp {
+        vtable: *const *const c_void,
+        refs: AtomicU32,
+    }
+    #[repr(C)]
+    struct FakeSite {
+        vtable: *const *const c_void,
+        refs: AtomicU32,
+        disp: *mut FakeDisp,
+    }
+    unsafe extern "system" fn disp_qi(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> i32 {
+        if *iid == IID_ICOREDISPATCHER || *iid == IID_IINSPECTABLE || *iid == IID_IUNKNOWN {
+            (*(this as *const FakeDisp)).refs.fetch_add(1, Ordering::AcqRel);
+            *out = this;
+            S_OK
+        } else {
+            *out = null_mut();
+            E_NOINTERFACE
+        }
+    }
+    unsafe extern "system" fn disp_add(this: *mut c_void) -> u32 {
+        (*(this as *const FakeDisp)).refs.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    unsafe extern "system" fn disp_rel(this: *mut c_void) -> u32 {
+        (*(this as *const FakeDisp)).refs.fetch_sub(1, Ordering::AcqRel) - 1
+    }
+    unsafe extern "system" fn site_qi(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> i32 {
+        if *iid == IID_IXAMLDIAGNOSTICS || *iid == IID_IVISUALTREESERVICE || *iid == IID_IUNKNOWN {
+            (*(this as *const FakeSite)).refs.fetch_add(1, Ordering::AcqRel);
+            *out = this;
+            S_OK
+        } else {
+            *out = null_mut();
+            E_NOINTERFACE
+        }
+    }
+    unsafe extern "system" fn site_add(this: *mut c_void) -> u32 {
+        (*(this as *const FakeSite)).refs.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    unsafe extern "system" fn site_rel(this: *mut c_void) -> u32 {
+        (*(this as *const FakeSite)).refs.fetch_sub(1, Ordering::AcqRel) - 1
+    }
+    unsafe extern "system" fn site_get_disp(this: *mut c_void, out: *mut *mut c_void) -> i32 {
+        let d = (*(this as *const FakeSite)).disp;
+        (*d).refs.fetch_add(1, Ordering::AcqRel);
+        *out = d.cast();
+        S_OK
+    }
+
+    let disp_vtbl: [*const c_void; 4] = [
+        disp_qi as *const c_void,
+        disp_add as *const c_void,
+        disp_rel as *const c_void,
+        null(),
+    ];
+    let site_vtbl: [*const c_void; 4] = [
+        site_qi as *const c_void,
+        site_add as *const c_void,
+        site_rel as *const c_void,
+        site_get_disp as *const c_void,
+    ];
+
+    unsafe {
+        let mut disp = FakeDisp { vtable: disp_vtbl.as_ptr(), refs: AtomicU32::new(1) };
+        let mut site = FakeSite { vtable: site_vtbl.as_ptr(), refs: AtomicU32::new(1), disp: &mut disp };
+        let mut engine: TapEngine = zeroed();
+        engine.host_kind = HOST_SYSTEM_SETTINGS;
+
+        engine.bind_site_for_host((&mut site as *mut FakeSite).cast());
+
+        assert_eq!(
+            site.refs.load(Ordering::Acquire),
+            1,
+            "SystemSettings must not retain any COM reference to XamlDiagnostics so ~XamlDiagnostics resets feature overrides"
+        );
+        assert!(engine.site.is_null() && engine.xaml_diag.is_null() && engine.vts.is_null());
+        assert_eq!(engine.settings_dispatcher, (&mut disp as *mut FakeDisp).cast());
+        assert_eq!(disp.refs.load(Ordering::Acquire), 2);
+
+        com_release(engine.settings_dispatcher);
+        assert_eq!(disp.refs.load(Ordering::Acquire), 1);
+    }
+
+    let src = include_str!("../src/tap/backdrop_tap.rs");
+    let set_site_fn = src.split_once("unsafe extern \"system\" fn site_set_site(").unwrap().1
+        .split_once("unsafe extern \"system\" fn site_get_site(").unwrap().0;
+    assert!(
+        set_site_fn.contains("detected_host != HOST_SYSTEM_SETTINGS"),
+        "site_set_site must avoid retaining punk_site on TapSite for HOST_SYSTEM_SETTINGS"
     );
 }

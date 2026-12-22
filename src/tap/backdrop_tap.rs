@@ -53,6 +53,10 @@ fn explorer_role(taskbar_pid: u32, pid: u32) -> u8 {
     if taskbar_pid != 0 && taskbar_pid != pid { HOST_FOLDERS } else { HOST_EXPLORER }
 }
 
+fn should_advise_visual_tree(host_kind: u8) -> bool {
+    matches!(host_kind, HOST_EXPLORER | HOST_START_MENU)
+}
+
 const MODE_FADE: u32 = 0;
 const MODE_FROSTED: u32 = 1;
 const MODE_TINTED: u32 = 2;
@@ -135,6 +139,14 @@ const IID_IOBJECTWITHSITE: GUID = GUID {
 const IID_IAGILEOBJECT: GUID = GUID {
     data1: 0x94EA2B94, data2: 0xE9CC, data3: 0x49E0,
     data4: [0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90],
+};
+const IID_IINSPECTABLE: GUID = GUID {
+    data1: 0xAF86E2E0, data2: 0xB12D, data3: 0x4C6A,
+    data4: [0x9C, 0x5A, 0xD7, 0xAA, 0x65, 0x10, 0x1E, 0x90],
+};
+const IID_IWEAKREFERENCESOURCE: GUID = GUID {
+    data1: 0x00000038, data2: 0x0000, data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
 };
 
 // xamlom.h IIDs
@@ -240,6 +252,22 @@ const IID_DISPATCHEDHANDLER: GUID = GUID {
     data1: 0xD1F276C4, data2: 0x98D8, data3: 0x4636,
     data4: [0xBF, 0x49, 0xEB, 0x79, 0x50, 0x75, 0x48, 0xE9],
 };
+const IID_IWINDOW: GUID = GUID {
+    data1: 0x3276167D, data2: 0xC9F6, data3: 0x462D,
+    data4: [0x9D, 0xE2, 0xAE, 0x4C, 0x1F, 0xD8, 0xC2, 0xE5],
+};
+const IID_IWINDOWSTATICS: GUID = GUID {
+    data1: 0x93328409, data2: 0x4EA1, data3: 0x4AFA,
+    data4: [0x83, 0xDC, 0x0C, 0x4E, 0x73, 0xE8, 0x8B, 0xB1],
+};
+const IID_IFRAMEWORKELEMENT: GUID = GUID {
+    data1: 0xA391D09B, data2: 0x4A99, data3: 0x4B7C,
+    data4: [0x9D, 0x8D, 0x6F, 0xA5, 0xD0, 0x1F, 0x6F, 0xBF],
+};
+const IID_IVISUALTREEHELPERSTATICS: GUID = GUID {
+    data1: 0xE75758C4, data2: 0xD25D, data3: 0x4B1D,
+    data4: [0x97, 0x1F, 0x59, 0x6F, 0x17, 0xF1, 0x2B, 0xAA],
+};
 
 // ============================================================================
 // Win32 / COM / WinRT Imports (only KERNEL32 static import)
@@ -333,6 +361,8 @@ type CoInitializeExFn = unsafe extern "system" fn(*mut c_void, u32) -> i32;
 type CoUninitializeFn = unsafe extern "system" fn();
 type WindowsCreateStringReferenceFn =
     unsafe extern "system" fn(*const u16, u32, *mut HSTRING_HEADER, *mut *mut c_void) -> i32;
+type WindowsGetStringRawBufferFn = unsafe extern "system" fn(*mut c_void, *mut u32) -> *const u16;
+type WindowsDeleteStringFn = unsafe extern "system" fn(*mut c_void) -> i32;
 type RoGetActivationFactoryFn =
     unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32;
 
@@ -340,6 +370,8 @@ struct WinRtApi {
     co_init: Option<CoInitializeExFn>,
     co_uninit: Option<CoUninitializeFn>,
     create_str_ref: Option<WindowsCreateStringReferenceFn>,
+    get_str_buf: Option<WindowsGetStringRawBufferFn>,
+    del_str: Option<WindowsDeleteStringFn>,
     get_factory: Option<RoGetActivationFactoryFn>,
 }
 
@@ -348,6 +380,8 @@ unsafe fn load_winrt_api() -> WinRtApi {
         co_init: None,
         co_uninit: None,
         create_str_ref: None,
+        get_str_buf: None,
+        del_str: None,
         get_factory: None,
     };
     const COMBASE_W: &[u16] = &[
@@ -364,6 +398,10 @@ unsafe fn load_winrt_api() -> WinRtApi {
         if !p3.is_null() { api.create_str_ref = Some(core::mem::transmute(p3)); }
         let p4 = GetProcAddress(combase, b"RoGetActivationFactory\0".as_ptr());
         if !p4.is_null() { api.get_factory = Some(core::mem::transmute(p4)); }
+        let p5 = GetProcAddress(combase, b"WindowsGetStringRawBuffer\0".as_ptr());
+        if !p5.is_null() { api.get_str_buf = Some(core::mem::transmute(p5)); }
+        let p6 = GetProcAddress(combase, b"WindowsDeleteString\0".as_ptr());
+        if !p6.is_null() { api.del_str = Some(core::mem::transmute(p6)); }
     }
     api
 }
@@ -677,6 +715,52 @@ unsafe fn com_release(obj: *mut c_void) -> u32 {
     f(obj)
 }
 
+unsafe fn get_weak_reference(obj: *mut c_void) -> *mut c_void {
+    let src = com_query_interface(obj, &IID_IWEAKREFERENCESOURCE);
+    if src.is_null() { return null_mut(); }
+    let f: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+        core::mem::transmute(vtable_slot(src, 3));
+    let mut weak = null_mut();
+    let hr = f(src, &mut weak);
+    com_release(src);
+    if hr >= 0 { weak } else { null_mut() }
+}
+
+unsafe fn weak_ref_resolve(weak: *mut c_void, riid: &GUID, out: *mut *mut c_void) -> i32 {
+    if weak.is_null() {
+        *out = null_mut();
+        return E_POINTER;
+    }
+    let f: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32 =
+        core::mem::transmute(vtable_slot(weak, 3));
+    f(weak, riid as *const GUID, out)
+}
+
+unsafe fn query_brush_iface_for_candidate(inspectable: *mut c_void, candidate_kind: u8) -> (u8, *mut c_void) {
+    if candidate_kind == TARGET_KIND_FILL {
+        let iface = com_query_interface(inspectable, &IID_ISHAPE);
+        if !iface.is_null() { return (BRUSH_IFACE_SHAPE, iface); }
+    } else if candidate_kind >= TARGET_KIND_SHELL_BACKDROP {
+        let iface = com_query_interface(inspectable, &IID_IBORDER);
+        if !iface.is_null() { return (BRUSH_IFACE_BORDER, iface); }
+        let iface = com_query_interface(inspectable, &IID_ICONTROL);
+        if !iface.is_null() { return (BRUSH_IFACE_CONTROL, iface); }
+        let iface = com_query_interface(inspectable, &IID_IPANEL);
+        if !iface.is_null() { return (BRUSH_IFACE_PANEL, iface); }
+    }
+    (BRUSH_IFACE_NONE, null_mut())
+}
+
+unsafe fn query_brush_iface_by_kind(inspectable: *mut c_void, iface_kind: u8) -> *mut c_void {
+    match iface_kind {
+        BRUSH_IFACE_SHAPE => com_query_interface(inspectable, &IID_ISHAPE),
+        BRUSH_IFACE_BORDER => com_query_interface(inspectable, &IID_IBORDER),
+        BRUSH_IFACE_CONTROL => com_query_interface(inspectable, &IID_ICONTROL),
+        BRUSH_IFACE_PANEL => com_query_interface(inspectable, &IID_IPANEL),
+        _ => null_mut(),
+    }
+}
+
 unsafe fn vts_advise(vts: *mut c_void, cb: *mut c_void) -> i32 {
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32 =
         core::mem::transmute(vtable_slot(vts, 3));
@@ -689,10 +773,149 @@ unsafe fn vts_unadvise(vts: *mut c_void, cb: *mut c_void) -> i32 {
     f(vts, cb)
 }
 
+unsafe fn xaml_diag_get_dispatcher(diag: *mut c_void, out: *mut *mut c_void) -> i32 {
+    let f: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+        core::mem::transmute(vtable_slot(diag, 3));
+    f(diag, out)
+}
+
 unsafe fn xaml_diag_get_inspectable(diag: *mut c_void, handle: u64, out: *mut *mut c_void) -> i32 {
     let f: unsafe extern "system" fn(*mut c_void, u64, *mut *mut c_void) -> i32 =
         core::mem::transmute(vtable_slot(diag, 6));
     f(diag, handle, out)
+}
+
+unsafe fn com_identity_handle(obj: *mut c_void) -> u64 {
+    let unk = com_query_interface(obj, &IID_IUNKNOWN);
+    if unk.is_null() { return 0; }
+    let h = unk as usize as u64;
+    com_release(unk);
+    h
+}
+
+unsafe fn inspectable_get_class_name(insp: *mut c_void, out_hstr: *mut *mut c_void) -> i32 {
+    let f: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+        core::mem::transmute(vtable_slot(insp, 4));
+    f(insp, out_hstr)
+}
+
+unsafe fn fe_get_name(fe: *mut c_void, out_hstr: *mut *mut c_void) -> i32 {
+    let f: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+        core::mem::transmute(vtable_slot(fe, 33));
+    f(fe, out_hstr)
+}
+
+unsafe fn hstring_as_ptr(api: &WinRtApi, hstr: *mut c_void) -> *const u16 {
+    if hstr.is_null() { return null(); }
+    match api.get_str_buf {
+        Some(f) => {
+            let mut len = 0u32;
+            f(hstr, &mut len)
+        }
+        None => null(),
+    }
+}
+
+unsafe fn hstring_delete(api: &WinRtApi, hstr: *mut c_void) {
+    if hstr.is_null() { return; }
+    if let Some(f) = api.del_str {
+        let _ = f(hstr);
+    }
+}
+
+unsafe fn window_get_current(api: &WinRtApi) -> *mut c_void {
+    const CLS_WINDOW: &[u16] = &[
+        b'W' as u16,b'i' as u16,b'n' as u16,b'd' as u16,b'o' as u16,b'w' as u16,b's' as u16,b'.' as u16,
+        b'U' as u16,b'I' as u16,b'.' as u16,b'X' as u16,b'a' as u16,b'm' as u16,b'l' as u16,b'.' as u16,
+        b'W' as u16,b'i' as u16,b'n' as u16,b'd' as u16,b'o' as u16,b'w' as u16, 0,
+    ];
+    let statics = get_winrt_factory(api, CLS_WINDOW, &IID_IWINDOWSTATICS);
+    if statics.is_null() { return null_mut(); }
+    let f: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+        core::mem::transmute(vtable_slot(statics, 6));
+    let mut win = null_mut();
+    let hr = f(statics, &mut win);
+    com_release(statics);
+    if hr >= 0 { win } else { null_mut() }
+}
+
+unsafe fn window_get_content(win: *mut c_void) -> *mut c_void {
+    if win.is_null() { return null_mut(); }
+    let f: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+        core::mem::transmute(vtable_slot(win, 8));
+    let mut content = null_mut();
+    let hr = f(win, &mut content);
+    if hr >= 0 { content } else { null_mut() }
+}
+
+unsafe fn get_visual_tree_helper_statics(api: &WinRtApi) -> *mut c_void {
+    const CLS_VTH: &[u16] = &[
+        b'W' as u16,b'i' as u16,b'n' as u16,b'd' as u16,b'o' as u16,b'w' as u16,b's' as u16,b'.' as u16,
+        b'U' as u16,b'I' as u16,b'.' as u16,b'X' as u16,b'a' as u16,b'm' as u16,b'l' as u16,b'.' as u16,
+        b'M' as u16,b'e' as u16,b'd' as u16,b'i' as u16,b'a' as u16,b'.' as u16,
+        b'V' as u16,b'i' as u16,b's' as u16,b'u' as u16,b'a' as u16,b'l' as u16,b'T' as u16,b'r' as u16,
+        b'e' as u16,b'e' as u16,b'H' as u16,b'e' as u16,b'l' as u16,b'p' as u16,b'e' as u16,b'r' as u16, 0,
+    ];
+    get_winrt_factory(api, CLS_VTH, &IID_IVISUALTREEHELPERSTATICS)
+}
+
+unsafe fn vth_get_child(vth: *mut c_void, dep: *mut c_void, idx: i32) -> *mut c_void {
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, i32, *mut *mut c_void) -> i32 =
+        core::mem::transmute(vtable_slot(vth, 10));
+    let mut child = null_mut();
+    let hr = f(vth, dep, idx, &mut child);
+    if hr >= 0 { child } else { null_mut() }
+}
+
+unsafe fn vth_get_children_count(vth: *mut c_void, dep: *mut c_void) -> i32 {
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut i32) -> i32 =
+        core::mem::transmute(vtable_slot(vth, 11));
+    let mut count = 0i32;
+    let hr = f(vth, dep, &mut count);
+    if hr >= 0 && count > 0 { count } else { 0 }
+}
+
+unsafe fn vth_get_parent(vth: *mut c_void, dep: *mut c_void) -> *mut c_void {
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32 =
+        core::mem::transmute(vtable_slot(vth, 12));
+    let mut parent = null_mut();
+    let hr = f(vth, dep, &mut parent);
+    if hr >= 0 { parent } else { null_mut() }
+}
+
+unsafe fn settings_element_kind(elem_type: *const u16, name: *const u16, under_root_scroll_presenter: bool) -> u8 {
+    if under_root_scroll_presenter
+        && wstr_ends_with_ascii(elem_type, b".Border")
+        && wstr_len(name) == 0
+    {
+        TARGET_KIND_SHELL_BACKDROP
+    } else if wstr_ends_with_ascii(elem_type, b"Page")
+        || wstr_eq_ascii(name, b"PaneRoot")
+        || wstr_eq_ascii(name, b"SettingsPageBackground")
+        || wstr_eq_ascii(name, b"SettingsPageBackground2")
+    {
+        TARGET_KIND_SHELL_CLEAR
+    } else {
+        0
+    }
+}
+
+unsafe fn settings_should_descend(elem_type: *const u16) -> bool {
+    if elem_type.is_null() { return true; }
+    const LEAF_SUFFIXES: &[&[u8]] = &[
+        b"TextBlock", b"Image", b"FontIcon", b"SymbolIcon", b"PathIcon", b"BitmapIcon",
+        b"Rectangle", b"Path", b"Ellipse", b"Line", b"Polygon", b"Polyline",
+        b"Button", b"ToggleSwitch", b"CheckBox", b"RadioButton", b"ComboBox", b"Slider",
+        b"TextBox", b"PasswordBox", b"RichEditBox", b"AutoSuggestBox", b"ProgressBar", b"ProgressRing",
+        b"ListView", b"GridView", b"ItemsControl", b"ItemsPresenter", b"ItemsStackPanel", b"ItemsWrapGrid",
+        b"NavigationViewItem", b"ScrollBar", b"Thumb", b"RepeatButton", b"ToolTip", b"Glyph",
+    ];
+    for suffix in LEAF_SUFFIXES {
+        if wstr_ends_with_ascii(elem_type, suffix) {
+            return false;
+        }
+    }
+    true
 }
 
 unsafe fn ui_get_opacity(ui: *mut c_void, out: *mut f64) -> i32 {
@@ -2314,9 +2537,11 @@ struct TrackedTarget {
     handle: u64,
     kind: u8,
     brush_iface_kind: u8,
-    ui_element: *mut c_void,
-    dep_obj: *mut c_void,
-    brush_iface: *mut c_void,
+    // Always hold ONLY an IWeakReference to XAML visual tree elements — never strong
+    // IUIElement/IDependencyObject/IPanel/IBorder refs. Pinning a ControlTemplate element
+    // (e.g. SplitView's PaneRoot in SystemSettings) prevents synchronous template teardown
+    // during CFrameworkElement::ApplyTemplate and crashes with E_INVALIDARG (0xc000027b).
+    weak_ref: *mut c_void,
     dispatcher: *mut c_void,
     original_fill: *mut c_void,
     applied_brush: *mut c_void,
@@ -2342,9 +2567,7 @@ impl TrackedTarget {
             handle: 0,
             kind: 0,
             brush_iface_kind: BRUSH_IFACE_NONE,
-            ui_element: null_mut(),
-            dep_obj: null_mut(),
-            brush_iface: null_mut(),
+            weak_ref: null_mut(),
             dispatcher: null_mut(),
             original_fill: null_mut(),
             applied_brush: null_mut(),
@@ -2370,9 +2593,7 @@ impl TrackedTarget {
         if !self.applied_brush.is_null() { com_release(self.applied_brush); self.applied_brush = null_mut(); }
         if !self.original_fill.is_null() { com_release(self.original_fill); self.original_fill = null_mut(); }
         if !self.dispatcher.is_null() { com_release(self.dispatcher); self.dispatcher = null_mut(); }
-        if !self.brush_iface.is_null() { com_release(self.brush_iface); self.brush_iface = null_mut(); }
-        if !self.dep_obj.is_null() { com_release(self.dep_obj); self.dep_obj = null_mut(); }
-        if !self.ui_element.is_null() { com_release(self.ui_element); self.ui_element = null_mut(); }
+        if !self.weak_ref.is_null() { com_release(self.weak_ref); self.weak_ref = null_mut(); }
         self.active = false;
     }
 }
@@ -2382,9 +2603,7 @@ struct TargetSnapshot {
     handle: u64,
     kind: u8,
     brush_iface_kind: u8,
-    ui_element: *mut c_void,
-    dep_obj: *mut c_void,
-    brush_iface: *mut c_void,
+    weak_ref: *mut c_void,
     dispatcher: *mut c_void,
     original_fill: *mut c_void,
     applied_brush: *mut c_void,
@@ -2410,9 +2629,7 @@ impl TargetSnapshot {
         if !self.applied_brush.is_null() { com_release(self.applied_brush); self.applied_brush = null_mut(); }
         if !self.original_fill.is_null() { com_release(self.original_fill); self.original_fill = null_mut(); }
         if !self.dispatcher.is_null() { com_release(self.dispatcher); self.dispatcher = null_mut(); }
-        if !self.brush_iface.is_null() { com_release(self.brush_iface); self.brush_iface = null_mut(); }
-        if !self.dep_obj.is_null() { com_release(self.dep_obj); self.dep_obj = null_mut(); }
-        if !self.ui_element.is_null() { com_release(self.ui_element); self.ui_element = null_mut(); }
+        if !self.weak_ref.is_null() { com_release(self.weak_ref); self.weak_ref = null_mut(); }
     }
 }
 
@@ -2463,6 +2680,7 @@ struct TapEngine {
     site: *mut c_void,
     xaml_diag: *mut c_void,
     vts: *mut c_void,
+    settings_dispatcher: *mut c_void,
     watcher: *mut VisualTreeWatcher,
     api: WinRtApi,
     nodes: *mut NodeMap,
@@ -2509,13 +2727,6 @@ impl TapEngine {
         (*engine).pending_apply = AtomicU32::new(0);
         (*engine).standby = AtomicU32::new(0);
 
-        if !site.is_null() {
-            com_add_ref(site);
-            (*engine).site = site;
-            (*engine).xaml_diag = com_query_interface(site, &IID_IXAMLDIAGNOSTICS);
-            (*engine).vts = com_query_interface(site, &IID_IVISUALTREESERVICE);
-        }
-
         (*engine).stop_event = CreateEventW(null_mut(), 1, 0, null());
         (*engine).open_shared_ipc();
         if !(*engine).shared_view.is_null() {
@@ -2528,6 +2739,10 @@ impl TapEngine {
                 (*engine).host_kind = HOST_SYSTEM_SETTINGS;
                 (*engine).is_real_explorer_exe = false;
             }
+        }
+        (*engine).bind_site_for_host(site);
+        if !(*engine).shared_view.is_null() {
+            let s = &*(*engine).shared_view;
             (*engine).write_host_pid_and_state(GetCurrentProcessId(), TAP_STATE_STARTING);
             if (*engine).host_kind == HOST_EXPLORER {
                 s.diag_set_site_count.fetch_add(1, Ordering::Relaxed);
@@ -2538,6 +2753,31 @@ impl TapEngine {
             }
         }
         engine
+    }
+
+    unsafe fn bind_site_for_host(&mut self, site: *mut c_void) {
+        if site.is_null() { return; }
+        if self.host_kind == HOST_SYSTEM_SETTINGS {
+            // SystemSettings must NOT retain any reference to XamlDiagnostics (site/xaml_diag/vts):
+            // DebugTool::CreateDiagnostics sets RuntimeEnabledFeatureDetector::SetFeatureOverride(5, true)
+            // which breaks SplitView::ApplyTemplate (0xc000027b E_INVALIDARG on Personalization -> Background
+            // and wallpaper changes) until ~XamlDiagnostics() runs and resets the feature override.
+            // Extract only CoreDispatcher transiently here and release XamlDiagnostics immediately.
+            let diag = com_query_interface(site, &IID_IXAMLDIAGNOSTICS);
+            if !diag.is_null() {
+                let mut insp = null_mut();
+                if xaml_diag_get_dispatcher(diag, &mut insp) >= 0 && !insp.is_null() {
+                    self.settings_dispatcher = com_query_interface(insp, &IID_ICOREDISPATCHER);
+                    com_release(insp);
+                }
+                com_release(diag);
+            }
+        } else {
+            com_add_ref(site);
+            self.site = site;
+            self.xaml_diag = com_query_interface(site, &IID_IXAMLDIAGNOSTICS);
+            self.vts = com_query_interface(site, &IID_IVISUALTREESERVICE);
+        }
     }
 
     unsafe fn add_ref(this: *mut Self) -> u32 {
@@ -2853,12 +3093,14 @@ impl TapEngine {
         let watcher = self.watcher; self.watcher = null_mut();
         let vts = self.vts; self.vts = null_mut();
         let diag = self.xaml_diag; self.xaml_diag = null_mut();
+        let sdisp = self.settings_dispatcher; self.settings_dispatcher = null_mut();
         let site = self.site; self.site = null_mut();
         ReleaseSRWLockExclusive(&mut self.lock);
 
         if !watcher.is_null() { com_release(watcher as *mut c_void); }
         if !vts.is_null() { com_release(vts); }
         if !diag.is_null() { com_release(diag); }
+        if !sdisp.is_null() { com_release(sdisp); }
         if !site.is_null() { com_release(site); }
         if !self.worker_thread.is_null() { CloseHandle(self.worker_thread); self.worker_thread = null_mut(); }
         if !self.stop_event.is_null() { CloseHandle(self.stop_event); self.stop_event = null_mut(); }
@@ -2919,9 +3161,7 @@ impl TapEngine {
         AcquireSRWLockExclusive(&mut self.lock);
         for t in self.targets.iter() {
             if t.active && t.handle == handle {
-                com_add_ref(t.ui_element);
-                com_add_ref(t.dep_obj);
-                com_add_ref(t.brush_iface);
+                com_add_ref(t.weak_ref);
                 com_add_ref(t.dispatcher);
                 com_add_ref(t.original_fill);
                 com_add_ref(t.applied_brush);
@@ -2931,9 +3171,7 @@ impl TapEngine {
                     handle: t.handle,
                     kind: t.kind,
                     brush_iface_kind: t.brush_iface_kind,
-                    ui_element: t.ui_element,
-                    dep_obj: t.dep_obj,
-                    brush_iface: t.brush_iface,
+                    weak_ref: t.weak_ref,
                     dispatcher: t.dispatcher,
                     original_fill: t.original_fill,
                     applied_brush: t.applied_brush,
@@ -2957,7 +3195,7 @@ impl TapEngine {
         ReleaseSRWLockExclusive(&mut self.lock);
 
         let mut snap = match snap_opt { Some(s) => s, None => return };
-        if snap.ui_element.is_null() {
+        if snap.weak_ref.is_null() {
             snap.release();
             return;
         }
@@ -2968,6 +3206,35 @@ impl TapEngine {
                 snap.release();
                 return;
             }
+        }
+
+        // Resolve the tracked XAML element transiently for this UI-thread call only; all
+        // strong refs are released before returning so ControlTemplate teardown is never blocked.
+        let mut inspectable = null_mut();
+        if weak_ref_resolve(snap.weak_ref, &IID_IINSPECTABLE, &mut inspectable) < 0 || inspectable.is_null() {
+            let mut retired: Option<TrackedTarget> = None;
+            AcquireSRWLockExclusive(&mut self.lock);
+            for t in self.targets.iter_mut() {
+                if t.active && t.handle == handle && t.weak_ref == snap.weak_ref {
+                    retired = Some(core::mem::replace(t, TrackedTarget::empty()));
+                    self.update_target_counts();
+                    break;
+                }
+            }
+            ReleaseSRWLockExclusive(&mut self.lock);
+            if let Some(mut r) = retired { r.release_all(); }
+            snap.release();
+            return;
+        }
+        let ui_element = com_query_interface(inspectable, &IID_IUIELEMENT);
+        let dep_obj = com_query_interface(inspectable, &IID_IDEPENDENCYOBJECT);
+        let brush_iface = query_brush_iface_by_kind(inspectable, snap.brush_iface_kind);
+        com_release(inspectable);
+        if ui_element.is_null() {
+            if !brush_iface.is_null() { com_release(brush_iface); }
+            if !dep_obj.is_null() { com_release(dep_obj); }
+            snap.release();
+            return;
         }
 
         let mut new_fill_overridden = snap.fill_overridden;
@@ -3023,14 +3290,14 @@ impl TapEngine {
 
             if !active_enabled {
                 if snap.opacity_overridden {
-                    let _ = ui_put_opacity(snap.ui_element, 1.0);
+                    let _ = ui_put_opacity(ui_element, 1.0);
                     new_opacity_overridden = false;
                 }
             } else {
                 let mut cur = 1.0f64;
-                let got = ui_get_opacity(snap.ui_element, &mut cur);
+                let got = ui_get_opacity(ui_element, &mut cur);
                 if got < 0 || (cur - wanted_opacity).abs() > 0.002 {
-                    let hr = ui_put_opacity(snap.ui_element, wanted_opacity);
+                    let hr = ui_put_opacity(ui_element, wanted_opacity);
                     if hr >= 0 { new_opacity_overridden = true; }
                     else { self.record_hresult(hr); }
                 } else if wanted_opacity < 0.999 {
@@ -3048,16 +3315,16 @@ impl TapEngine {
                 && (snap.kind == TARGET_KIND_SHELL_BACKDROP || start_region);
 
             // Restore BorderBrush if no longer overriding stroke
-            if !want_custom_stroke && snap.stroke_overridden && !snap.brush_iface.is_null() {
+            if !want_custom_stroke && snap.stroke_overridden && !brush_iface.is_null() {
                 if snap.had_local_stroke && !snap.original_stroke.is_null() {
-                    let _ = border_put_stroke_brush(snap.brush_iface, snap.original_stroke);
-                } else if !snap.dep_obj.is_null() {
+                    let _ = border_put_stroke_brush(brush_iface, snap.original_stroke);
+                } else if !dep_obj.is_null() {
                     let dp = get_border_stroke_dp(&self.api);
                     if !dp.is_null() {
-                        let _ = dep_clear_value(snap.dep_obj, dp);
+                        let _ = dep_clear_value(dep_obj, dp);
                         com_release(dp);
                     } else if !snap.original_stroke.is_null() {
-                        let _ = border_put_stroke_brush(snap.brush_iface, snap.original_stroke);
+                        let _ = border_put_stroke_brush(brush_iface, snap.original_stroke);
                     }
                 }
                 new_stroke_overridden = false;
@@ -3066,16 +3333,16 @@ impl TapEngine {
             }
 
             // Restore Fill/Background if no longer overriding fill
-            if !want_custom_fill && snap.fill_overridden && !snap.brush_iface.is_null() {
+            if !want_custom_fill && snap.fill_overridden && !brush_iface.is_null() {
                 if snap.had_local_fill && !snap.original_fill.is_null() {
-                    let _ = iface_put_bg_brush(snap.brush_iface_kind, snap.brush_iface, snap.original_fill);
-                } else if !snap.dep_obj.is_null() {
+                    let _ = iface_put_bg_brush(snap.brush_iface_kind, brush_iface, snap.original_fill);
+                } else if !dep_obj.is_null() {
                     let dp = get_bg_dp_for_iface(&self.api, snap.brush_iface_kind);
                     if !dp.is_null() {
-                        let _ = dep_clear_value(snap.dep_obj, dp);
+                        let _ = dep_clear_value(dep_obj, dp);
                         com_release(dp);
                     } else if !snap.original_fill.is_null() {
-                        let _ = iface_put_bg_brush(snap.brush_iface_kind, snap.brush_iface, snap.original_fill);
+                        let _ = iface_put_bg_brush(snap.brush_iface_kind, brush_iface, snap.original_fill);
                     }
                 }
                 new_fill_overridden = false;
@@ -3085,30 +3352,30 @@ impl TapEngine {
 
             if !active_enabled {
                 if snap.opacity_overridden {
-                    let _ = ui_put_opacity(snap.ui_element, 1.0);
+                    let _ = ui_put_opacity(ui_element, 1.0);
                     new_opacity_overridden = false;
                 }
             } else if !want_custom_fill {
                 // 100% clear (any mode) or Taskbar Fade mode: smoothly scale element Opacity!
                 let wanted_op = if active_trans >= 100 { 0.0 } else { alpha_ratio };
                 let mut cur = 1.0f64;
-                let got = ui_get_opacity(snap.ui_element, &mut cur);
+                let got = ui_get_opacity(ui_element, &mut cur);
                 if got < 0 || (cur - wanted_op).abs() > 0.002 {
-                    let hr = ui_put_opacity(snap.ui_element, wanted_op);
+                    let hr = ui_put_opacity(ui_element, wanted_op);
                     self.record_apply_hr(hr);
                     if hr >= 0 { new_opacity_overridden = true; }
                     else { self.record_hresult(hr); }
                 } else if wanted_op < 0.999 {
                     new_opacity_overridden = true;
                 }
-            } else if !snap.brush_iface.is_null() {
+            } else if !brush_iface.is_null() {
                 // Capture original background brush once before overriding
-                if !snap.fill_overridden && snap.original_fill.is_null() && !snap.dep_obj.is_null() {
+                if !snap.fill_overridden && snap.original_fill.is_null() && !dep_obj.is_null() {
                     let dp = get_bg_dp_for_iface(&self.api, snap.brush_iface_kind);
                     let unset = get_unset_value(&self.api);
                     if !dp.is_null() {
                         let mut local = null_mut();
-                        if dep_read_local_value(snap.dep_obj, dp, &mut local) >= 0 && !local.is_null() {
+                        if dep_read_local_value(dep_obj, dp, &mut local) >= 0 && !local.is_null() {
                             if !unset.is_null() && local == unset {
                                 new_had_local_fill = false;
                                 com_release(local);
@@ -3123,7 +3390,7 @@ impl TapEngine {
                     if !unset.is_null() { com_release(unset); }
                     if !original_fill_updated {
                         let mut cur_fill = null_mut();
-                        if iface_get_bg_brush(snap.brush_iface_kind, snap.brush_iface, &mut cur_fill) >= 0 && !cur_fill.is_null() {
+                        if iface_get_bg_brush(snap.brush_iface_kind, brush_iface, &mut cur_fill) >= 0 && !cur_fill.is_null() {
                             new_original_fill = cur_fill;
                             original_fill_updated = true;
                         }
@@ -3131,7 +3398,7 @@ impl TapEngine {
                 }
 
                 let mut current_fill = null_mut();
-                let _ = iface_get_bg_brush(snap.brush_iface_kind, snap.brush_iface, &mut current_fill);
+                let _ = iface_get_bg_brush(snap.brush_iface_kind, brush_iface, &mut current_fill);
                 let brush_still_matches = snap.fill_overridden
                     && !snap.applied_brush.is_null()
                     && current_fill == snap.applied_brush
@@ -3155,7 +3422,7 @@ impl TapEngine {
                     };
 
                     if !brush.is_null() {
-                        let hr = iface_put_bg_brush(snap.brush_iface_kind, snap.brush_iface, brush);
+                        let hr = iface_put_bg_brush(snap.brush_iface_kind, brush_iface, brush);
                         self.record_apply_hr(hr);
                         if hr >= 0 {
                             new_fill_overridden = true;
@@ -3164,7 +3431,7 @@ impl TapEngine {
                             if check_start {
                                 // A template can replace the local fill even after a successful setter.
                                 let mut actual = null_mut();
-                                verified = iface_get_bg_brush(snap.brush_iface_kind, snap.brush_iface, &mut actual) >= 0
+                                verified = iface_get_bg_brush(snap.brush_iface_kind, brush_iface, &mut actual) >= 0
                                     && actual == brush;
                                 com_release(actual);
                             }
@@ -3173,7 +3440,7 @@ impl TapEngine {
                             com_release(brush);
                         }
                     } else if snap.kind == TARGET_KIND_FILL {
-                        let _ = ui_put_opacity(snap.ui_element, alpha_ratio);
+                        let _ = ui_put_opacity(ui_element, alpha_ratio);
                         new_opacity_overridden = true;
                     }
                 }
@@ -3181,21 +3448,21 @@ impl TapEngine {
                 if new_fill_overridden && snap.kind == TARGET_KIND_FILL {
                     // Switching from native Fade must remove its previous element opacity.
                     let mut cur = 1.0f64;
-                    if ui_get_opacity(snap.ui_element, &mut cur) < 0 || (cur - 1.0).abs() > 0.002 {
-                        let _ = ui_put_opacity(snap.ui_element, 1.0);
+                    if ui_get_opacity(ui_element, &mut cur) < 0 || (cur - 1.0).abs() > 0.002 {
+                        let _ = ui_put_opacity(ui_element, 1.0);
                     }
                     new_opacity_overridden = false;
                 }
             }
 
             // Apply custom Mafium / Accent BorderBrush on Start Menu Border targets
-            if want_custom_stroke && !snap.brush_iface.is_null() {
-                if !snap.stroke_overridden && snap.original_stroke.is_null() && !snap.dep_obj.is_null() {
+            if want_custom_stroke && !brush_iface.is_null() {
+                if !snap.stroke_overridden && snap.original_stroke.is_null() && !dep_obj.is_null() {
                     let dp = get_border_stroke_dp(&self.api);
                     let unset = get_unset_value(&self.api);
                     if !dp.is_null() {
                         let mut local = null_mut();
-                        if dep_read_local_value(snap.dep_obj, dp, &mut local) >= 0 && !local.is_null() {
+                        if dep_read_local_value(dep_obj, dp, &mut local) >= 0 && !local.is_null() {
                             if !unset.is_null() && local == unset {
                                 new_had_local_stroke = false;
                                 com_release(local);
@@ -3210,7 +3477,7 @@ impl TapEngine {
                     if !unset.is_null() { com_release(unset); }
                     if !original_stroke_updated {
                         let mut cur_st = null_mut();
-                        if border_get_stroke_brush(snap.brush_iface, &mut cur_st) >= 0 && !cur_st.is_null() {
+                        if border_get_stroke_brush(brush_iface, &mut cur_st) >= 0 && !cur_st.is_null() {
                             new_original_stroke = cur_st;
                             original_stroke_updated = true;
                         }
@@ -3218,7 +3485,7 @@ impl TapEngine {
                 }
 
                 let mut cur_stroke = null_mut();
-                let _ = border_get_stroke_brush(snap.brush_iface, &mut cur_stroke);
+                let _ = border_get_stroke_brush(brush_iface, &mut cur_stroke);
                 let stroke_matches = snap.stroke_overridden
                     && !snap.applied_stroke.is_null()
                     && cur_stroke == snap.applied_stroke
@@ -3233,7 +3500,7 @@ impl TapEngine {
                     let eff_a = if start_region { (ba as u32 * 3 / 4) as u8 } else { ba };
                     let sbrush = create_solid_color_brush(&self.api, WinColor { a: eff_a, r: br, g: bg, b: bb });
                     if !sbrush.is_null() {
-                        if border_put_stroke_brush(snap.brush_iface, sbrush) >= 0 {
+                        if border_put_stroke_brush(brush_iface, sbrush) >= 0 {
                             new_stroke_overridden = true;
                             new_applied_stroke = sbrush;
                             applied_stroke_updated = true;
@@ -3256,8 +3523,8 @@ impl TapEngine {
         let mut orphan_brush = if applied_brush_updated { new_applied_brush } else { null_mut() };
         let mut orphan_orig_st = if original_stroke_updated { new_original_stroke } else { null_mut() };
         let mut orphan_st = if applied_stroke_updated { new_applied_stroke } else { null_mut() };
-        // Never invoke com_release() while holding self.lock: releasing a XAML brush can
-        // reenter OnVisualTreeChange on this same UI thread and self-deadlock on SRWLOCK.
+        // Never invoke com_release() while holding self.lock: releasing a XAML brush or element
+        // can reenter OnVisualTreeChange on this same UI thread and self-deadlock on SRWLOCK.
         let mut old_orig_fill = null_mut();
         let mut old_applied_brush = null_mut();
         let mut old_orig_stroke = null_mut();
@@ -3265,7 +3532,7 @@ impl TapEngine {
 
         AcquireSRWLockExclusive(&mut self.lock);
         for t in self.targets.iter_mut() {
-            if t.active && t.handle == handle && t.ui_element == snap.ui_element {
+            if t.active && t.handle == handle && t.weak_ref == snap.weak_ref {
                 t.verified = verified;
                 if verified { t.start_refresh = request; }
                 t.fill_overridden = new_fill_overridden;
@@ -3315,7 +3582,266 @@ impl TapEngine {
         if !orphan_brush.is_null() { com_release(orphan_brush); }
         if !orphan_orig_st.is_null() { com_release(orphan_orig_st); }
         if !orphan_st.is_null() { com_release(orphan_st); }
+        if !brush_iface.is_null() { com_release(brush_iface); }
+        if !dep_obj.is_null() { com_release(dep_obj); }
+        com_release(ui_element);
         snap.release();
+    }
+
+    unsafe fn init_settings_dispatcher(&mut self) -> bool {
+        AcquireSRWLockShared(&mut self.lock);
+        if !self.settings_dispatcher.is_null() {
+            ReleaseSRWLockShared(&mut self.lock);
+            return true;
+        }
+        let diag = self.xaml_diag;
+        if !diag.is_null() { com_add_ref(diag); }
+        ReleaseSRWLockShared(&mut self.lock);
+        if diag.is_null() { return false; }
+
+        let mut insp = null_mut();
+        let hr = xaml_diag_get_dispatcher(diag, &mut insp);
+        com_release(diag);
+        if hr < 0 || insp.is_null() {
+            self.record_hresult(hr);
+            return false;
+        }
+        let disp = com_query_interface(insp, &IID_ICOREDISPATCHER);
+        com_release(insp);
+        if disp.is_null() { return false; }
+
+        let mut old = null_mut();
+        AcquireSRWLockExclusive(&mut self.lock);
+        if self.settings_dispatcher.is_null() {
+            self.settings_dispatcher = disp;
+        } else {
+            old = disp;
+        }
+        ReleaseSRWLockExclusive(&mut self.lock);
+        if !old.is_null() { com_release(old); }
+        true
+    }
+
+    unsafe fn upsert_settings_target(&mut self, obj: *mut c_void, disp: *mut c_void, candidate_kind: u8) {
+        let handle = com_identity_handle(obj);
+        if handle == 0 { return; }
+
+        // Reuse existing live target so original_fill / applied_brush survive across walks.
+        let mut existing_weak = null_mut();
+        AcquireSRWLockShared(&mut self.lock);
+        for t in self.targets.iter() {
+            if t.active && t.handle == handle {
+                existing_weak = t.weak_ref;
+                if !existing_weak.is_null() { com_add_ref(existing_weak); }
+                break;
+            }
+        }
+        ReleaseSRWLockShared(&mut self.lock);
+        if !existing_weak.is_null() {
+            let mut resolved = null_mut();
+            let same = weak_ref_resolve(existing_weak, &IID_IINSPECTABLE, &mut resolved) >= 0
+                && !resolved.is_null()
+                && com_identity_handle(resolved) == handle;
+            if !resolved.is_null() { com_release(resolved); }
+            com_release(existing_weak);
+            if same { return; }
+        }
+
+        let weak_ref = get_weak_reference(obj);
+        let ui = com_query_interface(obj, &IID_IUIELEMENT);
+        let is_ui = !ui.is_null();
+        let (brush_iface_kind, brush_iface) = query_brush_iface_for_candidate(obj, candidate_kind);
+        if !brush_iface.is_null() { com_release(brush_iface); }
+        if !ui.is_null() { com_release(ui); }
+        if !is_ui || weak_ref.is_null() {
+            if !weak_ref.is_null() { com_release(weak_ref); }
+            return;
+        }
+
+        let mut inserted = false;
+        let mut old_entry: Option<TrackedTarget> = None;
+        AcquireSRWLockExclusive(&mut self.lock);
+        let mut slot = None;
+        for i in 0..MAX_TARGETS {
+            if self.shutting_down.load(Ordering::Acquire) != 0 { break; }
+            if self.targets[i].active && self.targets[i].handle == handle {
+                old_entry = Some(self.targets[i]);
+                slot = Some(i);
+                break;
+            }
+            if !self.targets[i].active && slot.is_none() {
+                slot = Some(i);
+            }
+        }
+        if let Some(idx) = slot {
+            if !disp.is_null() { com_add_ref(disp); }
+            self.targets[idx] = TrackedTarget {
+                active: true,
+                handle,
+                kind: candidate_kind,
+                brush_iface_kind,
+                weak_ref,
+                dispatcher: disp,
+                original_fill: null_mut(),
+                applied_brush: null_mut(),
+                original_stroke: null_mut(),
+                applied_stroke: null_mut(),
+                had_local_fill: false,
+                fill_overridden: false,
+                had_local_stroke: false,
+                stroke_overridden: false,
+                opacity_overridden: false,
+                applied_mode: 0,
+                applied_transparency: 0,
+                applied_tint: 0,
+                applied_border_argb: 0,
+                start_refresh: 0,
+                verified: false,
+            };
+            inserted = true;
+            self.update_target_counts();
+        }
+        ReleaseSRWLockExclusive(&mut self.lock);
+
+        if let Some(mut old) = old_entry { old.release_all(); }
+        if !inserted { com_release(weak_ref); }
+    }
+
+    unsafe fn sync_settings_visual_tree_on_ui_thread(&mut self, disp: *mut c_void) {
+        let win = window_get_current(&self.api);
+        if win.is_null() { return; }
+        let content = window_get_content(win);
+        com_release(win);
+        if content.is_null() { return; }
+
+        let vth = get_visual_tree_helper_statics(&self.api);
+        if vth.is_null() {
+            com_release(content);
+            return;
+        }
+
+        // 1. Walk UP from Window.Current.Content to locate the single root backdrop Border
+        //    under ScrollContentPresenter -> RootScrollViewer.
+        let mut cur = com_query_interface(content, &IID_IDEPENDENCYOBJECT);
+        for _ in 0..8 {
+            if cur.is_null() { break; }
+            let parent = vth_get_parent(vth, cur);
+            if parent.is_null() { break; }
+            let gp = vth_get_parent(vth, parent);
+            let mut found_backdrop = false;
+            if !gp.is_null() {
+                let mut p_cls = null_mut();
+                let mut gp_cls = null_mut();
+                let _ = inspectable_get_class_name(parent, &mut p_cls);
+                let _ = inspectable_get_class_name(gp, &mut gp_cls);
+                let p_ptr = hstring_as_ptr(&self.api, p_cls);
+                let gp_ptr = hstring_as_ptr(&self.api, gp_cls);
+                let is_root_presenter = wstr_ends_with_ascii(p_ptr, b"ScrollContentPresenter")
+                    && (wstr_ends_with_ascii(gp_ptr, b"RootScrollViewer")
+                        || wstr_ends_with_ascii(gp_ptr, b"ScrollViewer"));
+                hstring_delete(&self.api, p_cls);
+                hstring_delete(&self.api, gp_cls);
+                if is_root_presenter {
+                    let mut c_cls = null_mut();
+                    let mut c_name = null_mut();
+                    let _ = inspectable_get_class_name(cur, &mut c_cls);
+                    let fe = com_query_interface(cur, &IID_IFRAMEWORKELEMENT);
+                    if !fe.is_null() {
+                        let _ = fe_get_name(fe, &mut c_name);
+                        com_release(fe);
+                    }
+                    let kind = settings_element_kind(
+                        hstring_as_ptr(&self.api, c_cls),
+                        hstring_as_ptr(&self.api, c_name),
+                        true,
+                    );
+                    hstring_delete(&self.api, c_cls);
+                    hstring_delete(&self.api, c_name);
+                    if kind == TARGET_KIND_SHELL_BACKDROP {
+                        self.upsert_settings_target(cur, disp, kind);
+                        found_backdrop = true;
+                    }
+                }
+                com_release(gp);
+            }
+            if found_backdrop {
+                com_release(parent);
+                break;
+            }
+            com_release(cur);
+            cur = parent;
+        }
+        if !cur.is_null() { com_release(cur); }
+
+        // 2. Bounded BFS walk DOWN the shell skeleton from Window.Current.Content to clear
+        //    *Page, PaneRoot, SettingsPageBackground, and SettingsPageBackground2 transiently.
+        const QUEUE_CAP: usize = 256;
+        const MAX_VISITS: usize = 384;
+        const MAX_DEPTH: u8 = 20;
+        let mut queue: [(*mut c_void, u8); QUEUE_CAP] = [(null_mut(), 0); QUEUE_CAP];
+        let mut q_head = 0usize;
+        let mut q_tail = 0usize;
+        let mut q_len = 0usize;
+
+        let root_dep = com_query_interface(content, &IID_IDEPENDENCYOBJECT);
+        com_release(content);
+        if !root_dep.is_null() {
+            queue[q_tail] = (root_dep, 0);
+            q_tail = (q_tail + 1) % QUEUE_CAP;
+            q_len = 1;
+        }
+
+        let mut visited = 0usize;
+        while q_len > 0 && visited < MAX_VISITS {
+            let (node, depth) = queue[q_head];
+            queue[q_head] = (null_mut(), 0);
+            q_head = (q_head + 1) % QUEUE_CAP;
+            q_len -= 1;
+            visited += 1;
+
+            let mut cls_h = null_mut();
+            let mut name_h = null_mut();
+            let _ = inspectable_get_class_name(node, &mut cls_h);
+            let fe = com_query_interface(node, &IID_IFRAMEWORKELEMENT);
+            if !fe.is_null() {
+                let _ = fe_get_name(fe, &mut name_h);
+                com_release(fe);
+            }
+            let cls_ptr = hstring_as_ptr(&self.api, cls_h);
+            let name_ptr = hstring_as_ptr(&self.api, name_h);
+            let kind = settings_element_kind(cls_ptr, name_ptr, false);
+            let descend = depth < MAX_DEPTH && settings_should_descend(cls_ptr);
+            hstring_delete(&self.api, cls_h);
+            hstring_delete(&self.api, name_h);
+
+            if kind != 0 {
+                self.upsert_settings_target(node, disp, kind);
+            }
+
+            if descend {
+                let child_count = vth_get_children_count(vth, node);
+                let limit = if child_count > 64 { 64 } else { child_count };
+                for idx in 0..limit {
+                    if q_len >= QUEUE_CAP { break; }
+                    let child = vth_get_child(vth, node, idx);
+                    if !child.is_null() {
+                        queue[q_tail] = (child, depth + 1);
+                        q_tail = (q_tail + 1) % QUEUE_CAP;
+                        q_len += 1;
+                    }
+                }
+            }
+            com_release(node);
+        }
+
+        while q_len > 0 {
+            let (node, _) = queue[q_head];
+            queue[q_head] = (null_mut(), 0);
+            q_head = (q_head + 1) % QUEUE_CAP;
+            q_len -= 1;
+            if !node.is_null() { com_release(node); }
+        }
+        com_release(vth);
     }
 
     unsafe fn dispatch_apply_all(engine: *mut TapEngine, settings: BackdropSettings, wait_ms: u32) {
@@ -3323,6 +3849,11 @@ impl TapEngine {
         let mut disp_count = 0usize;
 
         AcquireSRWLockExclusive(&mut (*engine).lock);
+        if (*engine).host_kind == HOST_SYSTEM_SETTINGS && !(*engine).settings_dispatcher.is_null() {
+            com_add_ref((*engine).settings_dispatcher);
+            dispatchers[0] = (*engine).settings_dispatcher;
+            disp_count = 1;
+        }
         for t in (*engine).targets.iter() {
             if t.active && !t.dispatcher.is_null() {
                 let mut seen = false;
@@ -3397,6 +3928,9 @@ impl TapEngine {
         let settings = if retiring { BackdropSettings::default_native() }
             else if self.host_kind == HOST_START_MENU { self.read_shared_settings() }
             else { settings };
+        if self.host_kind == HOST_SYSTEM_SETTINGS && !retiring && settings.shell_settings_enabled {
+            self.sync_settings_visual_tree_on_ui_thread(disp);
+        }
         let mut handles: [u64; MAX_TARGETS] = [0; MAX_TARGETS];
         let mut count = 0usize;
 
@@ -3411,6 +3945,9 @@ impl TapEngine {
 
         for i in 0..count {
             self.apply_to_target_on_ui_thread(handles[i], settings);
+        }
+        if self.host_kind == HOST_SYSTEM_SETTINGS {
+            self.locked_target_count();
         }
         if retiring { self.release_targets(disp); }
     }
@@ -3669,41 +4206,26 @@ impl TapEngine {
             return false;
         }
 
+        // Convert to IWeakReference and probe interfaces/dispatcher, then release EVERY strong
+        // COM reference to the XAML element immediately so detached ControlTemplates can tear down.
+        let weak_ref = get_weak_reference(inspectable);
         let ui = com_query_interface(inspectable, &IID_IUIELEMENT);
+        let is_ui = !ui.is_null();
         let dep = com_query_interface(inspectable, &IID_IDEPENDENCYOBJECT);
-
-        let mut brush_iface_kind = BRUSH_IFACE_NONE;
-        let mut brush_iface = null_mut();
-        if candidate_kind == TARGET_KIND_FILL {
-            brush_iface = com_query_interface(inspectable, &IID_ISHAPE);
-            if !brush_iface.is_null() { brush_iface_kind = BRUSH_IFACE_SHAPE; }
-        } else if candidate_kind >= TARGET_KIND_SHELL_BACKDROP {
-            brush_iface = com_query_interface(inspectable, &IID_IBORDER);
-            if !brush_iface.is_null() {
-                brush_iface_kind = BRUSH_IFACE_BORDER;
-            } else {
-                brush_iface = com_query_interface(inspectable, &IID_ICONTROL);
-                if !brush_iface.is_null() {
-                    brush_iface_kind = BRUSH_IFACE_CONTROL;
-                } else {
-                    brush_iface = com_query_interface(inspectable, &IID_IPANEL);
-                    if !brush_iface.is_null() {
-                        brush_iface_kind = BRUSH_IFACE_PANEL;
-                    }
-                }
-            }
-        }
-        com_release(inspectable);
-
-        if ui.is_null() {
-            if !dep.is_null() { com_release(dep); }
-            if !brush_iface.is_null() { com_release(brush_iface); }
-            return false;
-        }
-
+        let (brush_iface_kind, brush_iface) = query_brush_iface_for_candidate(inspectable, candidate_kind);
         let mut disp = null_mut();
         if !dep.is_null() {
             let _ = dep_get_dispatcher(dep, &mut disp);
+        }
+        if !brush_iface.is_null() { com_release(brush_iface); }
+        if !dep.is_null() { com_release(dep); }
+        if !ui.is_null() { com_release(ui); }
+        com_release(inspectable);
+
+        if !is_ui || weak_ref.is_null() {
+            if !disp.is_null() { com_release(disp); }
+            if !weak_ref.is_null() { com_release(weak_ref); }
+            return false;
         }
 
         let mut inserted = false;
@@ -3728,9 +4250,7 @@ impl TapEngine {
                 handle: target_handle,
                 kind: candidate_kind,
                 brush_iface_kind,
-                ui_element: ui,
-                dep_obj: dep,
-                brush_iface,
+                weak_ref,
                 dispatcher: disp,
                 original_fill: null_mut(),
                 applied_brush: null_mut(),
@@ -3759,9 +4279,7 @@ impl TapEngine {
 
         if !inserted {
             if !disp.is_null() { com_release(disp); }
-            if !brush_iface.is_null() { com_release(brush_iface); }
-            if !dep.is_null() { com_release(dep); }
-            com_release(ui);
+            com_release(weak_ref);
             return false;
         }
 
@@ -3911,11 +4429,18 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
 
         // A separate folder process has no taskbar tree. Only its Win32 panes
         // need updates, so don't subscribe to unrelated XAML changes.
+        // SystemSettings must ALSO never call AdviseVisualTreeChange: Windows.UI.Xaml's
+        // Diagnostics::RuntimeObjectCache pins every visual tree element strongly while
+        // advised, breaking SplitView::ApplyTemplate (PaneRoot) with E_INVALIDARG (0xc000027b).
         if !owns_proc_mtx {
             (*engine).shutting_down.store(1, Ordering::Release);
         } else if (*engine).host_kind == HOST_FOLDERS {
             (*engine).write_host_state(TAP_STATE_APPLIED);
-        } else if !vts_init.is_null() && !watcher_init.is_null() {
+        } else if (*engine).host_kind == HOST_SYSTEM_SETTINGS {
+            if (*engine).init_settings_dispatcher() {
+                (*engine).write_host_state(TAP_STATE_WATCHING);
+            }
+        } else if should_advise_visual_tree((*engine).host_kind) && !vts_init.is_null() && !watcher_init.is_null() {
             // Always mark `advised = true` so non-resident shutdown unconditionally calls
             // vts_unadvise() even if Windows 11 24H2 returns partial E_UNEXPECTED (0x8000FFFF).
             advised = true;
@@ -3934,6 +4459,7 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
         if !vts_init.is_null() { com_release(vts_init); }
 
         let is_start = (*engine).host_kind == HOST_START_MENU;
+        let is_settings = (*engine).host_kind == HOST_SYSTEM_SETTINGS;
         let mut start_refresh = StartRefresh::default();
         let mut shell_wake = false;
         let mut last_seq = 0u32;
@@ -3941,7 +4467,7 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
         let mut host_proc: *mut c_void = null_mut();
         let mut watched_host_pid = 0u32;
         let mut last_heartbeat = 0u32;
-        let mut stale_heartbeat_ticks = 0u32;
+        let mut last_heartbeat_at = GetTickCount64();
 
         'session: loop {
             while (*engine).shutting_down.load(Ordering::Acquire) == 0
@@ -3959,7 +4485,7 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
                         host_proc = OpenProcess(SYNCHRONIZE, 0, hpid);
                         watched_host_pid = hpid;
                         last_heartbeat = s.host_heartbeat.load(Ordering::Acquire);
-                        stale_heartbeat_ticks = 0;
+                        last_heartbeat_at = GetTickCount64();
                     }
 
                     // All exits share the restoration pass below.
@@ -3982,6 +4508,9 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
                         last_seq = seq;
                     } else if seq != last_seq || pending_apply {
                         let settings = (*engine).read_shared_settings();
+                        if is_settings {
+                            let _ = (*engine).init_settings_dispatcher();
+                        }
                         // Only wake this host's XAML dispatcher when settings affecting it changed,
                         // a new target arrived asynchronously, or on explicit reapplication.
                         let should_dispatch = match (*engine).host_kind {
@@ -4044,8 +4573,11 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
                 }
 
                 // Sleep indefinitely in Explorer when no periodic cabinet polling or pending watch is needed;
-                // otherwise poll at a low cadence (750ms for new Explorer windows, 1000ms for AppContainer heartbeat).
-                let wait_ms = if !host_proc.is_null() {
+                // SystemSettings uses lightweight periodic VisualTreeHelper sync (350ms) so newly navigated
+                // pages and recreated SplitView PaneRoots are styled without AdviseVisualTreeChange.
+                let wait_ms = if is_settings && last_settings.shell_settings_enabled {
+                    350
+                } else if !host_proc.is_null() {
                     if (*engine).is_real_explorer_exe && last_settings.shell_explorer_enabled {
                         750
                     } else if !is_start && (*engine).read_host_state() == TAP_STATE_WATCHING {
@@ -4083,26 +4615,31 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
                         let s = &*(*engine).shared_view;
 
                         // AppContainer crash auto-restore when OpenProcess(SYNCHRONIZE) isn't permitted
-                        if host_proc.is_null() && watched_host_pid != 0
-                            && (!(*engine).is_real_explorer_exe || wait_ms >= 1000)
-                        {
+                        if host_proc.is_null() && watched_host_pid != 0 {
                             let hb = s.host_heartbeat.load(Ordering::Acquire);
+                            let now = GetTickCount64();
                             if hb != 0 {
                                 if hb == last_heartbeat {
-                                    stale_heartbeat_ticks += 1;
-                                    if stale_heartbeat_ticks >= 7 {
+                                    if now.saturating_sub(last_heartbeat_at) >= 7000 {
                                         break; // Host process died without setting shutdown
                                     }
                                 } else {
                                     last_heartbeat = hb;
-                                    stale_heartbeat_ticks = 0;
+                                    last_heartbeat_at = now;
                                 }
                             }
                         }
 
                         let settings = (*engine).read_shared_settings();
                         let seq = s.command_seq.load(Ordering::Acquire);
-                        if !is_start && seq == last_seq
+                        if is_settings && seq == last_seq && settings.shell_settings_enabled {
+                            if (*engine).init_settings_dispatcher() {
+                                TapEngine::dispatch_apply_all(engine, settings, 250);
+                                if (*engine).locked_target_count() > 0 {
+                                    (*engine).write_host_state(TAP_STATE_APPLIED);
+                                }
+                            }
+                        } else if !is_start && seq == last_seq
                             && (*engine).host_xaml_enabled(settings)
                             && (*engine).read_host_state() == TAP_STATE_WATCHING
                             && (*engine).locked_target_count() > 0
@@ -4207,6 +4744,7 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
         let vts_end = (*engine).vts; (*engine).vts = null_mut();
         let watcher_end = (*engine).watcher; (*engine).watcher = null_mut();
         let diag_end = (*engine).xaml_diag; (*engine).xaml_diag = null_mut();
+        let sdisp_end = (*engine).settings_dispatcher; (*engine).settings_dispatcher = null_mut();
         let site_end = (*engine).site; (*engine).site = null_mut();
         if !(*engine).nodes.is_null() {
             (*(*engine).nodes).clear();
@@ -4222,6 +4760,7 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
         if !watcher_end.is_null() { com_release(watcher_end as *mut c_void); }
         if !vts_end.is_null() { com_release(vts_end); }
         if !diag_end.is_null() { com_release(diag_end); }
+        if !sdisp_end.is_null() { com_release(sdisp_end); }
         if !site_end.is_null() { com_release(site_end); }
 
         if !wake_event.is_null() { CloseHandle(wake_event); }
@@ -4589,11 +5128,19 @@ unsafe extern "system" fn site_set_site(this: *mut TapSite, punk_site: *mut c_vo
         return E_FAIL;
     }
 
-    com_add_ref(punk_site);
-    AcquireSRWLockExclusive(&mut (*this).lock);
-    (*this).site = punk_site;
-    (*this).engine = engine;
-    ReleaseSRWLockExclusive(&mut (*this).lock);
+    // For SystemSettings, do NOT retain punk_site on TapSite so XamlDiagnostics::Launch
+    // drops XamlDiagnostics to refcount 0 on return, running ~XamlDiagnostics() and clearing
+    // RuntimeEnabledFeatureDetector::SetFeatureOverride(5, false). The worker thread retains
+    // its own TapEngine refcount and DLL module pin independently.
+    if detected_host != HOST_SYSTEM_SETTINGS {
+        com_add_ref(punk_site);
+        AcquireSRWLockExclusive(&mut (*this).lock);
+        (*this).site = punk_site;
+        (*this).engine = engine;
+        ReleaseSRWLockExclusive(&mut (*this).lock);
+    } else {
+        TapEngine::release(engine);
+    }
 
     S_OK
 }
