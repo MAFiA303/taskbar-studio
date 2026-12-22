@@ -74,24 +74,42 @@ pub fn local_folder() -> PathBuf {
     PathBuf::from(base).join("TaskbarStudio")
 }
 
+static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn save_text_atomic(content: &str, path: &Path) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    let pid = unsafe { crate::win32::GetCurrentProcessId() };
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = PathBuf::from(format!("{}.{}.{}.tmp", path.display(), pid, seq));
     let written = fs::File::create(&tmp).and_then(|mut f| {
         f.write_all(content.as_bytes())?;
         f.sync_all()
     });
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     // The rename replaces the old file in one step. Deleting it first would leave a moment with
-    // no saved file at all.
-    match written.and_then(|()| fs::rename(&tmp, path)) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            Err(e)
+    // no saved file at all. Retry briefly on transient Windows sharing/access contention.
+    let mut last_err = None;
+    for attempt in 0..8u32 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let transient = e.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(e.raw_os_error(), Some(5) | Some(32));
+                last_err = Some(e);
+                if !transient || attempt == 7 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(8 * (attempt + 1) as u64));
+            }
         }
     }
+    let _ = fs::remove_file(&tmp);
+    Err(last_err.unwrap())
 }
 
 pub fn try_read_attr<'a>(xml: &'a str, name: &str) -> Option<&'a str> {

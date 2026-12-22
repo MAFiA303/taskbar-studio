@@ -809,10 +809,18 @@ pub fn visible_window_bounds(hwnd: HWND) -> ScreenRect {
     ScreenRect::new(r.left as f64, r.top as f64, (r.right - r.left) as f64, (r.bottom - r.top) as f64)
 }
 
+pub fn window_cloaked_reason(hwnd: HWND) -> u32 {
+    let Some(f) = dyn_apis().dwm_get else { return 0; };
+    let mut cloaked: u32 = 0;
+    if unsafe { f(hwnd, 14, &mut cloaked as *mut u32 as *mut c_void, 4) == 0 } {
+        cloaked
+    } else {
+        0
+    }
+}
+
 pub fn is_window_cloaked(hwnd: HWND) -> bool {
-    let Some(f) = dyn_apis().dwm_get else { return false; };
-    let mut cloaked: i32 = 0;
-    unsafe { f(hwnd, 14, &mut cloaked as *mut i32 as *mut c_void, 4) == 0 && cloaked != 0 }
+    window_cloaked_reason(hwnd) != 0
 }
 
 pub fn is_resizable_window(hwnd: HWND) -> bool {

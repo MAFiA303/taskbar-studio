@@ -590,6 +590,169 @@ mod tests {
         assert_eq!(decoded[1].name, "Razer Game Manager Service 3");
     }
 
+    #[test]
+    fn cleaner_blocks_ldsvc_substring_bypass_and_protects_all_open_suites() {
+        use crate::cleaner::is_protected_service;
+        // Bug #5: short substring "ldsvc" must not let *ShieldSvc or OS svchost bypass protection.
+        assert!(is_protected_service("NvShieldSvc", r"C:\Windows\System32\svchost.exe"),
+            "NvShieldSvc must stay protected and never match PACE ldsvc");
+        assert!(is_protected_service("DefenderShieldSvc", r"C:\ProgramData\Microsoft\Windows Defender\DefenderShieldSvc.exe"),
+            "DefenderShieldSvc must stay protected");
+        assert!(is_protected_service("AppFieldSvc", r"C:\Windows\System32\AppFieldSvc.exe"),
+            "Windows System32 service ending in ldSvc must stay protected");
+
+        // Bug #3: Xbox and Google Play Games launch child games too, so they must stay open while a game runs.
+        let xbox_procs = [(100, 1, "XboxPcApp.exe", 10), (200, 100, "ForzaHorizon5.exe", 20)];
+        assert_eq!(planned_closures(&[100], &[200], &xbox_procs), Vec::<u32>::new(),
+            "Xbox app must not be closed while a game it launched is open");
+        let gpg_procs = [(100, 1, "GooglePlayGames.exe", 10), (200, 100, "crosvm.exe", 20)];
+        assert_eq!(planned_closures(&[100], &[200], &gpg_procs), Vec::<u32>::new(),
+            "Google Play Games must not be closed while its emulator window is open");
+
+        // Bug #6: PID reuse in ancestor_pids must not create phantom open ancestors or phantom open launchers.
+        let reused_open = [(300, 1, "chrome.exe", 50), (500, 300, "Discord.exe", 10)];
+        assert_eq!(planned_closures(&[500], &[300], &reused_open), vec![500],
+            "Discord whose dead parent PID was reused by a newer browser must still be closable");
+        let reused_launcher = [(300, 1, "steam.exe", 50), (500, 300, "game.exe", 10)];
+        assert_eq!(planned_closures(&[300], &[500], &reused_launcher), vec![300],
+            "Idle Steam that reused a dead parent PID of an older game must not be treated as its launcher");
+    }
+
+    #[test]
+    fn save_text_atomic_survives_concurrent_writers() {
+        let dir = std::env::temp_dir().join(format!(
+            "TaskbarStudio.AtomicStress.{}",
+            unsafe { crate::win32::GetCurrentProcessId() }
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("shared.txt");
+        let handles: Vec<_> = (0..6)
+            .map(|tid| {
+                let p = path.clone();
+                std::thread::spawn(move || {
+                    for iter in 0..30 {
+                        let body = format!("writer={} iter={}\n", tid, iter);
+                        crate::theme::save_text_atomic(&body, &p)
+                            .unwrap_or_else(|e| panic!("concurrent save_text_atomic failed (tid={tid}, iter={iter}): {e}"));
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("concurrent atomic save worker panicked");
+        }
+        let final_content = std::fs::read_to_string(&path).unwrap();
+        assert!(final_content.starts_with("writer="));
+        let leftover_tmp: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmp.is_empty(), "No .tmp files should remain after atomic saves");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleaner_window_cloaking_and_suite_service_helpers() {
+        use crate::cleaner::{
+            binary_exe_name, match_suite_rule, parse_restore_plan, parse_service_op_result,
+            plan_still_idle, remove_paused_service_record, should_skip_suite_service,
+            window_counts_as_open, OpenApps, ProcInfo,
+        };
+        use std::collections::{HashMap, HashSet};
+
+        // Bug #1: Virtual Desktop windows & UWP ApplicationFrameWindows (DWM_CLOAKED_SHELL=2) count as open,
+        // while DWM_CLOAKED_APP (1), inherited (4), tool windows, zero-rect helpers, and bare CoreWindows do not.
+        assert!(window_counts_as_open(true, false, 0, 0, "Notepad", true));
+        assert!(!window_counts_as_open(false, false, 0, 0, "Notepad", true));
+        assert!(window_counts_as_open(true, false, 2, 0, "Chrome_WidgetWin_1", true));
+        assert!(window_counts_as_open(true, true, 2, 0, "ApplicationFrameWindow", false));
+        assert!(window_counts_as_open(true, false, 2, 0, "ApplicationFrameWindow", true));
+        assert!(!window_counts_as_open(true, false, 2, 0, "Windows.UI.Core.CoreWindow", true));
+        assert!(!window_counts_as_open(true, false, 2, 0x80, "Chrome_WidgetWin_1", true));
+        assert!(!window_counts_as_open(true, false, 2, 0, "HelperWnd", false));
+        assert!(!window_counts_as_open(true, false, 1, 0, "ThumbnailDeviceHelperWnd", true));
+        assert!(!window_counts_as_open(true, false, 4, 0, "InheritedWnd", true));
+
+        // Bug #5: binary_exe_name strips folder paths & args; PACE "=ldsvc" matches only exact LDSvc.
+        assert_eq!(binary_exe_name(r#""C:\Program Files\PACE\LDSvc.exe" -run"#), "LDSvc.exe");
+        assert_eq!(binary_exe_name(r#"C:\Users\claude\Tools\backup.exe --auto"#), "backup.exe");
+        assert_eq!(binary_exe_name(r#"C:\Users\steam\My App\My Service.exe --flag"#), "My Service.exe");
+        assert_eq!(match_suite_rule("LDSvc.exe").map(|r| r.id), Some("pace"));
+        assert_eq!(match_suite_rule("NvShieldSvc").map(|r| r.id), None);
+        assert_eq!(match_suite_rule(binary_exe_name(r#"C:\Users\claude\Tools\backup.exe"#)).map(|r| r.id), None);
+
+        // Bug #3: Any open suite (e.g. Claude, ChatGPT, Razer) or running wsl.exe skips its services.
+        let mut procs = HashMap::new();
+        procs.insert(10, ProcInfo { pid: 10, parent_pid: 1, exe_name: "Claude.exe".into(), created: 10, ..Default::default() });
+        procs.insert(20, ProcInfo { pid: 20, parent_pid: 1, exe_name: "wsl.exe".into(), created: 12, ..Default::default() });
+        let open = OpenApps::find(&HashSet::from([10u32]), &procs);
+        assert!(should_skip_suite_service("claude", &procs, &open));
+        assert!(should_skip_suite_service("wsl", &procs, &open));
+        assert!(!should_skip_suite_service("spotify", &procs, &open));
+
+        // Bug #4: Newly spawned game or sibling window during WM_CLOSE grace period protects the launcher/app.
+        let mut sel = HashMap::new();
+        sel.insert(100, ProcInfo { pid: 100, parent_pid: 1, exe_name: "steam.exe".into(), created: 10, ..Default::default() });
+        sel.insert(101, ProcInfo { pid: 101, parent_pid: 100, exe_name: "steamwebhelper.exe".into(), created: 11, ..Default::default() });
+        sel.insert(200, ProcInfo { pid: 200, parent_pid: 1, exe_name: "Discord.exe".into(), created: 12, ..Default::default() });
+        let mut fresh = sel.clone();
+        fresh.insert(500, ProcInfo { pid: 500, parent_pid: 100, exe_name: "game.exe".into(), created: 30, ..Default::default() });
+        fresh.insert(600, ProcInfo { pid: 600, parent_pid: 1, exe_name: "Discord.exe".into(), created: 31, ..Default::default() });
+        let still = plan_still_idle(&[100, 101, 200], &sel, &fresh, &HashSet::from([500u32, 600u32]));
+        assert!(still.is_empty(), "Newly spawned game (500) and sibling Discord (600) must spare steam & Discord");
+
+        // Bug #7b/7e/2: strict result parsing, LIFO restore order, and incremental record removal.
+        assert_eq!(parse_service_op_result("ok=2 fail=1\n"), Some((2, 1)));
+        assert_eq!(parse_service_op_result(""), None);
+        assert_eq!(parse_service_op_result("ok=2\n"), None);
+        let plan_body = "ChildSvc|2|Child\nParentSvc|2|Parent\n";
+        let ordered = parse_restore_plan(plan_body);
+        assert_eq!(ordered.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), vec!["ParentSvc", "ChildSvc"]);
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "TaskbarStudio.PausedInc.{}",
+            unsafe { crate::win32::GetCurrentProcessId() }
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let paused_file = tmp_dir.join("paused-services.txt");
+        crate::theme::save_text_atomic("SvcA|2|A\nSvcB|2|B\n", &paused_file).unwrap();
+        assert!(remove_paused_service_record(&paused_file, "svca"));
+        assert_eq!(std::fs::read_to_string(&paused_file).unwrap(), "SvcB|2|B\n");
+        assert!(remove_paused_service_record(&paused_file, "SvcB"));
+        assert!(!paused_file.exists(), "Removing the last paused service record deletes the file");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cleaner_source_pins_batch1_invariants() {
+        let source = include_str!("cleaner.rs");
+        // Bug #1: collect_open_window_pids must not blanket-reject DWM_CLOAKED_SHELL virtual desktop windows.
+        let collect_fn = source.split_once("pub fn collect_open_window_pids(").unwrap().1
+            .split_once("fn process_created(").unwrap().0;
+        assert!(!collect_fn.contains("!is_window_cloaked("),
+            "collect_open_window_pids must inspect cloaked reason rather than rejecting all cloaked windows");
+
+        // Bug #3: scan_targets_from must skip running services for ANY suite with an open window, not only GAME_LAUNCHERS.
+        let scan_fn = source.split_once("fn scan_targets_from(").unwrap().1
+            .split_once("// 2. Add non-service").unwrap().0;
+        assert!(!scan_fn.contains("GAME_LAUNCHERS.contains(&id.as_str()) && open.has_suite_open"),
+            "Running services for any open suite (Claude, ChatGPT, Xbox, Razer, etc.) must be skipped");
+
+        // Bug #7d: QueryServiceConfigW failure must default orig_start to 0, never SERVICE_AUTO_START.
+        let stop_fn = source.split_once("fn stop_single_service(").unwrap().1
+            .split_once("fn restore_single_service(").unwrap().0;
+        assert!(!stop_fn.contains("let mut orig_start = if can_change_config { SERVICE_AUTO_START } else { 0 };"),
+            "QueryServiceConfigW failure must not default orig_start to SERVICE_AUTO_START");
+
+        // Bug #7a/7c: restore_single_service must handle ERROR_SERVICE_DOES_NOT_EXIST and check ChangeServiceConfigW result.
+        let restore_fn = source.split_once("fn restore_single_service(").unwrap().1
+            .split_once("pub fn run_service_op_cli(").unwrap().0;
+        assert!(restore_fn.contains("1060"), "restore_single_service must detect ERROR_SERVICE_DOES_NOT_EXIST (1060)");
+        assert!(restore_fn.contains("ChangeServiceConfigW(") && restore_fn.contains("!= 0"),
+            "restore_single_service must check ChangeServiceConfigW return value");
+    }
+
     /// (pid, parent pid, exe name, start time)
     type FakeProc = (u32, u32, &'static str, u64);
 
