@@ -471,6 +471,12 @@ impl CompactTaskbar {
 
         let existing_type = unsafe { GetWindowRgn(layout.window, current) };
         if existing_type != REGION_ERROR && unsafe { EqualRgn(current, next) } != 0 {
+            if self.styled_window.is_null() {
+                // Adopt an already-applied compact HRGN (e.g. after a crash/restart) so
+                // is_intact() works and restore() cleanly unclips the taskbar later.
+                self.styled_window = layout.window;
+                self.styled_process = layout.process_id;
+            }
             self.save_applied_region(next);
             self.applied_sections = Some(sections.clone());
             self.applied_radius = radius;
@@ -482,8 +488,16 @@ impl CompactTaskbar {
             return false;
         }
 
-        self.save_applied_region(next);
+        // Copy `next` before transferring ownership to SetWindowRgn, and only commit it
+        // to `self.applied_region` after SetWindowRgn actually succeeds.
+        let saved = unsafe { CreateRectRgn(0, 0, 0, 0) };
+        let copied = !saved.is_null()
+            && unsafe { CombineRgn(saved, next, null_mut(), REGION_COPY) } != REGION_ERROR;
+        if !copied && !saved.is_null() {
+            unsafe { DeleteObject(saved); }
+        }
         if unsafe { SetWindowRgn(layout.window, next, 1) } == 0 {
+            if copied { unsafe { DeleteObject(saved); } }
             unsafe {
                 DeleteObject(next);
                 DeleteObject(current);
@@ -491,6 +505,10 @@ impl CompactTaskbar {
             return false;
         }
         // Window manager now owns `next`.
+        if !self.applied_region.is_null() {
+            unsafe { DeleteObject(self.applied_region); }
+        }
+        self.applied_region = if copied { saved } else { null_mut() };
         clear_window_gdi_surface(layout.window);
         self.applied_sections = Some(sections.clone());
         self.applied_radius = radius;
@@ -520,7 +538,11 @@ impl CompactTaskbar {
         if self.styled_window.is_null() { return; }
         let restored = self.styled_window;
         if same_window(self.styled_window, self.styled_process) {
-            unsafe { SetWindowRgn(self.styled_window, self.original_region, 1); }
+            if unsafe { SetWindowRgn(self.styled_window, self.original_region, 1) } == 0
+                && !self.original_region.is_null()
+            {
+                unsafe { DeleteObject(self.original_region); }
+            }
             clear_window_gdi_surface(restored);
         } else if !self.original_region.is_null() {
             unsafe { DeleteObject(self.original_region); }

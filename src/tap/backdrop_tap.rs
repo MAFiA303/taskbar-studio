@@ -311,6 +311,7 @@ extern "system" {
     fn GetModuleHandleW(name: *const u16) -> *mut c_void;
     fn GetModuleFileNameW(module: *mut c_void, buf: *mut u16, size: u32) -> u32;
     fn GetModuleHandleExW(flags: u32, name: *const c_void, out_mod: *mut *mut c_void) -> i32;
+    fn FreeLibrary(module: *mut c_void) -> i32;
     fn FreeLibraryAndExitThread(module: *mut c_void, exit_code: u32) -> !;
     fn LoadLibraryW(name: *const u16) -> *mut c_void;
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> *const c_void;
@@ -2421,6 +2422,7 @@ impl TargetSnapshot {
 
 static ACTIVE_GENERATION: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_CALLBACKS: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_WORKERS: AtomicU32 = AtomicU32::new(0);
 
 // Formats a process-scoped Win32 kernel object name (e.g. "Local\\TS.TapMtx.1234\0") without std.
 fn format_pid_object_name(prefix: &[u8], pid: u32, buf: &mut [u16; 64]) -> *const u16 {
@@ -2472,6 +2474,7 @@ struct TapEngine {
     update_event: *mut c_void,
     stop_event: *mut c_void,
     worker_thread: *mut c_void,
+    module_pin: *mut c_void,
     start_layout_dirty: AtomicU32,
     pending_apply: AtomicU32,
     standby: AtomicU32,
@@ -2730,7 +2733,8 @@ impl TapEngine {
         }
     }
 
-    unsafe fn mark_start_layout(&self) {
+    // Caller MUST hold `self.lock` (shared or exclusive) so `self.update_event` cannot race with close_shared_ipc.
+    unsafe fn mark_start_layout_locked(&self) {
         if self.host_kind == HOST_START_MENU && self.start_layout_dirty.swap(1, Ordering::AcqRel) == 0
             && !self.update_event.is_null() {
             SetEvent(self.update_event);
@@ -2884,9 +2888,23 @@ impl TapEngine {
         if watcher.is_null() { return false; }
         (*engine).watcher = watcher;
 
+        // Pin the DLL synchronously BEFORE CreateThread so COM cannot unload the module
+        // in the window between SetSite returning and worker_thread_proc starting.
+        let mut pin: *mut c_void = null_mut();
+        let _ = GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            DllGetClassObject as *const c_void,
+            &mut pin,
+        );
+        (*engine).module_pin = pin;
+        ACTIVE_WORKERS.fetch_add(1, Ordering::AcqRel);
+
         Self::add_ref(engine);
         let thread = CreateThread(null_mut(), 0, worker_thread_proc, engine as *mut c_void, 0, null_mut());
         if thread.is_null() {
+            ACTIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
+            (*engine).module_pin = null_mut();
+            if !pin.is_null() { FreeLibrary(pin); }
             (*engine).watcher = null_mut();
             com_release(watcher as *mut c_void);
             Self::release(engine);
@@ -3509,7 +3527,7 @@ impl TapEngine {
                     }
                 }
                 if already_tracked && matches!(candidate_kind, TARGET_KIND_SHELL_BACKDROP | TARGET_KIND_SHELL_CLEAR) {
-                    self.mark_start_layout();
+                    self.mark_start_layout_locked();
                 }
                 if !already_tracked {
                     let mut cslot = None;
@@ -3751,7 +3769,9 @@ impl TapEngine {
         // inside Windows.UI.Xaml.dll's AdviseVisualTreeChange / tree-mutation walk and can
         // trigger 0xc000027b E_UNEXPECTED FailFast). Schedule async apply on the worker thread.
         if self.standby.load(Ordering::Acquire) == 0 && self.host_xaml_enabled(settings) {
-            self.mark_start_layout();
+            if self.host_kind == HOST_START_MENU {
+                self.start_layout_dirty.swap(1, Ordering::AcqRel);
+            }
             self.pending_apply.store(1, Ordering::Release);
             AcquireSRWLockShared(&mut self.lock);
             if !self.update_event.is_null() {
@@ -3805,14 +3825,9 @@ impl StartRefresh {
 
 extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
     unsafe {
-        let mut module_pin: *mut c_void = null_mut();
-        let _ = GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-            DllGetClassObject as *const c_void,
-            &mut module_pin,
-        );
-
         let engine = param as *mut TapEngine;
+        let module_pin = (*engine).module_pin;
+        (*engine).module_pin = null_mut();
         let co_hr = if let Some(co_init) = (*engine).api.co_init {
             co_init(null_mut(), 0)
         } else {
@@ -4236,7 +4251,9 @@ extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
             }
             Sleep(5);
         }
+        let remaining_workers = ACTIVE_WORKERS.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
         let safe_to_unload = !module_pin.is_null()
+            && remaining_workers == 0
             && ACTIVE_CALLBACKS.load(Ordering::Acquire) == 0
             && IN_HOOK_CALLS.load(Ordering::Acquire) == 0
             && ACTIVE_OBJECTS.load(Ordering::Acquire) == 0;
@@ -4696,5 +4713,13 @@ pub unsafe extern "system" fn DllGetClassObject(
 
 #[no_mangle]
 pub unsafe extern "system" fn DllCanUnloadNow() -> i32 {
-    if ACTIVE_OBJECTS.load(Ordering::Acquire) == 0 { S_OK } else { S_FALSE }
+    if ACTIVE_OBJECTS.load(Ordering::Acquire) == 0
+        && ACTIVE_CALLBACKS.load(Ordering::Acquire) == 0
+        && IN_HOOK_CALLS.load(Ordering::Acquire) == 0
+        && ACTIVE_WORKERS.load(Ordering::Acquire) == 0
+    {
+        S_OK
+    } else {
+        S_FALSE
+    }
 }

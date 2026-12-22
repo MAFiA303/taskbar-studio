@@ -84,6 +84,7 @@ struct BackgroundStudio {
     settings: Option<Child>,
     pending_color: Option<i32>,
     pending_tray_menu: bool,
+    cleaned_up: bool,
 }
 
 impl BackgroundStudio {
@@ -100,6 +101,25 @@ impl BackgroundStudio {
             settings: None,
             pending_color: None,
             pending_tray_menu: false,
+            cleaned_up: false,
+        }
+    }
+
+    unsafe fn cleanup_once(&mut self) {
+        if self.cleaned_up { return; }
+        self.cleaned_up = true;
+        if !self.window.is_null() {
+            KillTimer(self.window, STARTUP_TRIM_TIMER_ID);
+            if self.shell_message != 0 {
+                DeregisterShellHookWindow(self.window);
+            }
+            self.window_split.set_shortcuts(self.window, false);
+            self.set_tray_icon(false);
+        }
+        self.controller.dispose();
+        let editor = self.settings_window();
+        if !editor.is_null() {
+            PostMessageW(editor, 0x0010, 0, 0);
         }
     }
 
@@ -371,9 +391,18 @@ impl BackgroundStudio {
                 }
                 0
             }
-            0x0010 => 0,
+            0x0010 => {
+                // WM_CLOSE: shut down cleanly when requested by installers/taskkill/OS.
+                self.request_exit();
+                0
+            }
             0x0016 => {
-                if wp != 0 { self.request_exit(); }
+                // WM_ENDSESSION: Windows may terminate the process as soon as this returns,
+                // so flush settings and restore taskbar/work-area state synchronously here.
+                if wp != 0 {
+                    self.cleanup_once();
+                    self.request_exit();
+                }
                 0
             }
             _ => DefWindowProcW(handle, msg, wp, lp),
@@ -471,17 +500,7 @@ pub fn run(minimized: bool) -> i32 {
 
             unsafe {
                 let h = &mut *host_ptr;
-                KillTimer(hwnd, STARTUP_TRIM_TIMER_ID);
-                if h.shell_message != 0 {
-                    DeregisterShellHookWindow(hwnd);
-                }
-                h.controller.dispose();
-                h.window_split.set_shortcuts(hwnd, false);
-                h.set_tray_icon(false);
-                let editor = h.settings_window();
-                if !editor.is_null() {
-                    PostMessageW(editor, 0x0010, 0, 0);
-                }
+                h.cleanup_once();
                 DestroyWindow(hwnd);
                 h.window = null_mut();
             }

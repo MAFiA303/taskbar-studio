@@ -784,3 +784,49 @@ fn standby_restore_preserves_targets_and_wake_name_formats_pid() {
         assert!(engine.update_event.is_null());
     }
 }
+
+#[test]
+fn dll_can_unload_now_blocks_while_callbacks_hooks_or_workers_active() {
+    unsafe {
+        let orig_obj = ACTIVE_OBJECTS.swap(0, Ordering::AcqRel);
+        let orig_cb = ACTIVE_CALLBACKS.swap(0, Ordering::AcqRel);
+        let orig_hook = IN_HOOK_CALLS.swap(0, Ordering::AcqRel);
+        let orig_workers = ACTIVE_WORKERS.swap(0, Ordering::AcqRel);
+
+        let idle_res = DllCanUnloadNow();
+
+        ACTIVE_CALLBACKS.store(1, Ordering::Release);
+        let cb_res = DllCanUnloadNow();
+        ACTIVE_CALLBACKS.store(0, Ordering::Release);
+
+        IN_HOOK_CALLS.store(1, Ordering::Release);
+        let hook_res = DllCanUnloadNow();
+        IN_HOOK_CALLS.store(0, Ordering::Release);
+
+        ACTIVE_WORKERS.store(1, Ordering::Release);
+        let worker_res = DllCanUnloadNow();
+        ACTIVE_WORKERS.store(0, Ordering::Release);
+
+        ACTIVE_OBJECTS.store(orig_obj, Ordering::Release);
+        ACTIVE_CALLBACKS.store(orig_cb, Ordering::Release);
+        IN_HOOK_CALLS.store(orig_hook, Ordering::Release);
+        ACTIVE_WORKERS.store(orig_workers, Ordering::Release);
+
+        assert_eq!(idle_res, S_OK, "DllCanUnloadNow must return S_OK when completely idle");
+        assert_eq!(cb_res, S_FALSE, "DllCanUnloadNow must return S_FALSE while ACTIVE_CALLBACKS > 0");
+        assert_eq!(hook_res, S_FALSE, "DllCanUnloadNow must return S_FALSE while IN_HOOK_CALLS > 0");
+        assert_eq!(worker_res, S_FALSE, "DllCanUnloadNow must return S_FALSE while ACTIVE_WORKERS > 0");
+    }
+
+    let src = include_str!("../src/tap/backdrop_tap.rs");
+    let start_fn = src.split_once("unsafe fn start_worker(").unwrap().1
+        .split_once("unsafe fn apply_to_target_on_ui_thread").unwrap().0;
+    assert!(
+        start_fn.contains("GetModuleHandleExW("),
+        "start_worker must pin the module synchronously before CreateThread"
+    );
+    assert!(
+        src.contains("unsafe fn mark_start_layout_locked(") && !src.contains("unsafe fn mark_start_layout(&self)"),
+        "mark_start_layout must only read self.update_event while engine.lock is held"
+    );
+}

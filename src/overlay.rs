@@ -207,8 +207,21 @@ impl TaskbarOverlay {
             rcWork: RECT::default(),
             dwFlags: 0,
         };
-        if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 || change.monitor != info.rcMonitor { return; }
-        let mut restored = restore_work_area_edge(info.rcWork, change.original, change.expanded, change.edge);
+        if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 { return; }
+        let current_bar = if change.monitor != info.rcMonitor {
+            find_taskbar_rect_on_monitor(monitor)
+        } else {
+            None
+        };
+        let mut restored = compute_restored_work_area(
+            info.rcMonitor,
+            info.rcWork,
+            change.monitor,
+            change.original,
+            change.expanded,
+            change.edge,
+            current_bar,
+        );
         if info.rcWork != restored
             && unsafe {
                 SystemParametersInfoW(
@@ -461,6 +474,53 @@ fn restore_work_area_edge(mut work: RECT, orig: RECT, exp: RECT, edge: DockEdge)
     work
 }
 
+fn compute_restored_work_area(
+    current_mon: RECT,
+    current_work: RECT,
+    orig_mon: RECT,
+    orig_work: RECT,
+    expanded_work: RECT,
+    edge: DockEdge,
+    current_bar: Option<RECT>,
+) -> RECT {
+    if current_mon == orig_mon {
+        return restore_work_area_edge(current_work, orig_work, expanded_work, edge);
+    }
+    // Resolution or DPI changed while overlay was active: if the current work area still
+    // stretches across the taskbar edge, reclaim space using the current taskbar bounds.
+    let Some(bar) = current_bar else { return current_work; };
+    let mut work = current_work;
+    match edge {
+        DockEdge::Bottom if work.bottom == current_mon.bottom && bar.top > work.top && bar.top < current_mon.bottom => {
+            work.bottom = bar.top;
+        }
+        DockEdge::Top if work.top == current_mon.top && bar.bottom < work.bottom && bar.bottom > current_mon.top => {
+            work.top = bar.bottom;
+        }
+        DockEdge::Right if work.right == current_mon.right && bar.left > work.left && bar.left < current_mon.right => {
+            work.right = bar.left;
+        }
+        DockEdge::Left if work.left == current_mon.left && bar.right < work.right && bar.right > current_mon.left => {
+            work.left = bar.right;
+        }
+        _ => {}
+    }
+    work
+}
+
+fn find_taskbar_rect_on_monitor(monitor: HMONITOR) -> Option<RECT> {
+    let (bars, count) = fill_taskbars_buf();
+    for &bar in &bars[..count] {
+        if monitor_handle_for_window(bar) == monitor {
+            let b = window_bounds(bar);
+            if !b.is_empty() {
+                return Some(to_rect(b));
+            }
+        }
+    }
+    None
+}
+
 fn touches_taskbar_boundary(vis: ScreenRect, b: RECT, edge: DockEdge, tol: i32) -> bool {
     let t = tol as f64;
     match edge {
@@ -584,4 +644,31 @@ fn fill_taskbars_buf() -> ([HWND; 8], usize) {
 fn fill_taskbars() -> Vec<HWND> {
     let (buf, n) = fill_taskbars_buf();
     buf[..n].to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_work_area_recovers_after_resolution_or_dpi_change() {
+        let orig_mon = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let orig_work = RECT { left: 0, top: 0, right: 2560, bottom: 1392 };
+        let expanded = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+
+        // Resolution changed to 1920x1080 while overlay left rcWork == rcMonitor.
+        let new_mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let new_bar = RECT { left: 0, top: 1032, right: 1920, bottom: 1080 };
+        let restored = compute_restored_work_area(
+            new_mon, new_mon, orig_mon, orig_work, expanded, DockEdge::Bottom, Some(new_bar),
+        );
+        assert_eq!(restored, RECT { left: 0, top: 0, right: 1920, bottom: 1032 });
+
+        // If Windows already reserved the new taskbar band, leave it untouched.
+        let already_ok = RECT { left: 0, top: 0, right: 1920, bottom: 1032 };
+        assert_eq!(
+            compute_restored_work_area(new_mon, already_ok, orig_mon, orig_work, expanded, DockEdge::Bottom, Some(new_bar)),
+            already_ok
+        );
+    }
 }

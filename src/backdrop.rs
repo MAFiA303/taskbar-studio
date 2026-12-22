@@ -555,6 +555,20 @@ impl TaskbarBackdrop {
         }
     }
 
+    /// Bumps the shared-memory host heartbeat without touching Explorer or launching attaches,
+    /// keeping Start Menu and Windows Settings AppContainer taps alive during auto-hide repair.
+    pub fn pulse_heartbeat(&mut self) -> bool {
+        if self.shared.disposed.load(Ordering::SeqCst) || !self.owns_shared_ipc() {
+            return false;
+        }
+        let guard = self.shared.handles.lock().unwrap();
+        if guard.view.is_null() { return false; }
+        self.heartbeat_counter = self.heartbeat_counter.wrapping_add(1);
+        if self.heartbeat_counter <= 0 { self.heartbeat_counter = 1; }
+        unsafe { *(guard.view.add(96) as *mut i32) = self.heartbeat_counter; }
+        true
+    }
+
     fn taskbar_tap_is_ready(&self, explorer_pid: u32) -> bool {
         explorer_pid != 0 && self.shared.read_int(12) == explorer_pid as i32
             && self.shared.read_int(56) == 3 && self.shared.read_int(24) > 0

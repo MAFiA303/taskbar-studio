@@ -1208,4 +1208,82 @@ mod tests {
         assert!(!reg_error_is_missing(234)); // ERROR_MORE_DATA
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn compact_taskbar_adopts_existing_equal_region_and_restores_cleanly() {
+        let cls = utf16("STATIC");
+        let empty = utf16("");
+        let dummy = unsafe {
+            CreateWindowExW(0x0000_0080, cls.as_ptr(), empty.as_ptr(), 0, 0, 0, 1920, 48, null_mut(), null_mut(), null_mut(), null_mut())
+        };
+        assert!(!dummy.is_null());
+        let pid = get_window_pid(dummy);
+        let bar = ScreenRect::new(0.0, 1032.0, 1920.0, 48.0);
+        let layout = TaskbarLayout {
+            window: dummy,
+            process_id: pid,
+            bounds: bar,
+            scale: 1.0,
+            sections: Some(vec![
+                ScreenRect::new(600.0, 0.0, 720.0, 48.0),
+                ScreenRect::new(1650.0, 0.0, 270.0, 48.0),
+            ]),
+            unavailable_reason: None,
+        };
+        let pos = TaskbarPosition {
+            window: dummy,
+            bar,
+            screen: ScreenRect::new(0.0, 0.0, 1920.0, 1080.0),
+            scale: 1.0,
+        };
+
+        // Simulate a previous instance leaving a compact HRGN on the taskbar before crashing (without Drop/restore).
+        let mut prev = CompactTaskbar::new();
+        assert!(prev.apply(&layout, &pos, 16));
+        std::mem::forget(prev);
+
+        // Fresh instance sees EqualRgn match on first apply — it MUST adopt the window so is_intact & restore work!
+        let mut fresh = CompactTaskbar::new();
+        assert!(!fresh.apply(&layout, &pos, 16));
+        assert!(fresh.is_intact(dummy), "Fresh CompactTaskbar must adopt styled_window on EqualRgn fast path");
+        fresh.restore();
+
+        let probe = unsafe { CreateRectRgn(0, 0, 0, 0) };
+        let rtype = unsafe { GetWindowRgn(dummy, probe) };
+        unsafe { DeleteObject(probe); }
+        unsafe { DestroyWindow(dummy); }
+        assert_eq!(rtype, 0, "restore() after adopting EqualRgn must clear the window HRGN back to unclipped (ERROR=0)");
+    }
+
+    #[test]
+    fn overlay_background_and_controller_batch3_invariants() {
+        let overlay_src = include_str!("overlay.rs");
+        let bg_src = include_str!("background.rs");
+        let ctrl_src = include_str!("controller.rs");
+
+        // Bug #18: restore_work_area must not bail out unconditionally when monitor bounds changed.
+        let restore_fn = overlay_src.split_once("fn restore_work_area(").unwrap().1
+            .split_once("fn extend_snapped_and_maximized_windows(").unwrap().0;
+        assert!(
+            !restore_fn.contains("|| change.monitor != info.rcMonitor { return; }"),
+            "restore_work_area must recover work area from current taskbar bounds when resolution/DPI changed"
+        );
+
+        // Bug #19: WM_ENDSESSION must run synchronous cleanup before returning, and WM_CLOSE must exit cleanly.
+        let wm_close = bg_src.split_once("0x0010 =>").unwrap().1.split_once("0x0016 =>").unwrap().0;
+        assert!(wm_close.contains("request_exit"), "WM_CLOSE must request a clean exit instead of ignoring shutdown");
+        let wm_endsession = bg_src.split_once("0x0016 =>").unwrap().1.split_once("_ => DefWindowProcW").unwrap().0;
+        assert!(
+            wm_endsession.contains("cleanup_once") || wm_endsession.contains("dispose"),
+            "WM_ENDSESSION must run synchronous cleanup before returning"
+        );
+
+        // Bug #20: start_repair_auto_hide must keep backdrop_timer alive so AppContainer heartbeats don't expire.
+        let repair_fn = ctrl_src.split_once("pub fn start_repair_auto_hide(").unwrap().1
+            .split_once("pub fn finish_repair_auto_hide(").unwrap().0;
+        assert!(
+            !repair_fn.contains("self.backdrop_timer.stop();"),
+            "start_repair_auto_hide must not stop backdrop_timer while Start/Settings taps rely on host_heartbeat"
+        );
+    }
 }

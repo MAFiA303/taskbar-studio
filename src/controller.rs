@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -107,7 +108,7 @@ pub struct TaskbarController {
     overlay_idle_ticks: i32,
     trimmed_after_settle: bool,
     repair_generation: i32,
-    resetting_auto_hide: bool,
+    resetting_auto_hide: Arc<AtomicBool>,
     restore_auto_hide_after_overlay: bool,
     was_visible: bool,
 
@@ -161,7 +162,7 @@ impl TaskbarController {
             overlay_idle_ticks: 0,
             trimmed_after_settle: false,
             repair_generation: 0,
-            resetting_auto_hide: false,
+            resetting_auto_hide: Arc::new(AtomicBool::new(false)),
             restore_auto_hide_after_overlay: false,
             was_visible: false,
             accent_rgb: 0x8B68E6,
@@ -256,7 +257,13 @@ impl TaskbarController {
         match id {
             COMPACT_TIMER_ID if self.compact_timer.enabled => self.refresh_compact(),
             REVEAL_TIMER_ID => self.watch_reveal(),
-            BACKDROP_TIMER_ID => self.refresh_backdrop(false),
+            BACKDROP_TIMER_ID => {
+                if self.repair_in_progress() {
+                    self.backdrop.pulse_heartbeat();
+                } else {
+                    self.refresh_backdrop(false);
+                }
+            }
             SAVE_TIMER_ID => self.save_pending_settings(),
             OVERLAY_TIMER_ID => self.refresh_overlay(),
             PREVIEW_TIMER_ID if self.overlay_taskbar => self.overlay.update_preview(),
@@ -558,11 +565,14 @@ impl TaskbarController {
         self.compact_timer.stop();
         self.stop_compact_measurement();
         self.reveal_timer.stop();
-        self.backdrop_timer.stop();
+        // Keep backdrop_timer running when shell themes are active so on_timer(BACKDROP_TIMER_ID)
+        // keeps pulsing host_heartbeat for Start/Settings AppContainer taps during long repairs.
+        self.backdrop_timer.set_enabled(self.needs_backdrop() || self.needs_any_shell_theme());
         self.recovery.end_recovery(true);
 
         let host_raw = self.host_window as usize;
         let slot = Arc::clone(&self.pending_repair);
+        let resetting = Arc::clone(&self.resetting_auto_hide);
         thread::spawn(move || {
             let result = if autohide::wait_until_hidden(1200) {
                 RepairResult::Hidden
@@ -571,9 +581,11 @@ impl TaskbarController {
             } else if restart_confirmed {
                 autohide::restart_explorer()
             } else {
+                resetting.store(true, Ordering::Release);
                 set_taskbar_auto_hide(false);
                 thread::sleep(Duration::from_millis(250));
                 set_taskbar_auto_hide(true);
+                resetting.store(false, Ordering::Release);
                 if autohide::wait_until_hidden(2500) {
                     RepairResult::Hidden
                 } else if autohide::taskbar_in_use() {
@@ -823,7 +835,7 @@ impl TaskbarController {
         self.backdrop.dispose();
         restore_legacy_taskbar_opacity();
         self.taskbar.restore();
-        if self.resetting_auto_hide { set_taskbar_auto_hide(true); }
+        if self.resetting_auto_hide.swap(false, Ordering::AcqRel) { set_taskbar_auto_hide(true); }
         self.recovery.end_recovery(true);
     }
 }
@@ -870,6 +882,26 @@ mod tests {
         assert!(c.theme_change_timer.enabled, "broadcast must arm debounce timer");
         assert!(!c.measuring, "broadcast must not synchronously invoke compact/shell refresh");
         assert_eq!(c.compact_steady_ticks, 3);
+    }
+
+    #[test]
+    fn backdrop_timer_pulses_heartbeat_during_repair_without_attaching() {
+        let mut buf = [0u8; 256];
+        let mut c = TaskbarController::new(PathBuf::new());
+        c.theme_start_menu = true;
+        c.backdrop.attach_test_view(buf.as_mut_ptr(), 4242);
+        assert!(c.backdrop.try_take_over_ipc());
+        let before_hb = i32::from_le_bytes([buf[96], buf[97], buf[98], buf[99]]);
+
+        c.repair = RepairResult::Checking;
+        c.backdrop.set_status(BackdropStatus::Active);
+        c.on_timer(BACKDROP_TIMER_ID);
+
+        let hb = i32::from_le_bytes([buf[96], buf[97], buf[98], buf[99]]);
+        let status = c.backdrop.status();
+        c.backdrop.detach_test_view();
+        assert_ne!(hb, before_hb, "BACKDROP_TIMER_ID during repair must keep bumping host_heartbeat for AppContainer taps");
+        assert_eq!(status, BackdropStatus::Active, "repair heartbeat tick must not disrupt backdrop status or re-attach Explorer");
     }
 }
 
