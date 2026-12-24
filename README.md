@@ -15,7 +15,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/MAFiA303/taskbar-studio/releases/latest/download/Taskbar.Studio.exe"><b>Download <code>Taskbar.Studio.exe</code></b></a> · ~720 KB portable binary · No installer or admin rights required
+  <a href="https://github.com/MAFiA303/taskbar-studio/releases/latest/download/Taskbar.Studio.exe"><b>Download x64 (Intel / AMD)</b></a>
+  ·
+  <a href="https://github.com/MAFiA303/taskbar-studio/releases/latest/download/Taskbar.Studio.ARM64.exe"><b>Download ARM64 (Snapdragon)</b></a>
+  <br />
+  Portable Windows 11 app · No installer or admin rights required
 </p>
 
 <table>
@@ -61,6 +65,8 @@
 
 ## Quick start
 
+Check **Settings → System → About → System type** in Windows. Use the x64 build for Intel or AMD and the native ARM64 build for Snapdragon. The embedded taskbar library must run inside Windows Explorer. When updating from an older copy, exit Taskbar Studio and sign out and back in to unload the previous library before testing the new build.
+
 - **General** sets the Windows dark accent and shared transparency. Applied custom colors enter the 6-swatch palette by replacing the least recently used unused swatch.
 - **Taskbar** controls compact mode, corner radius, extending windows under the taskbar (automatically yields to fullscreen games and video), and auto-hide.
 - **File Explorer**, **Start menu**, and **Settings** each support independent color and transparency overrides. Click any swatch to override right away, or click the **chain icon** to relink.
@@ -80,6 +86,15 @@ Requires Rust (`x86_64-pc-windows-gnu`) — no `.NET`, no external crates, and n
 .\build.ps1
 .\tests\test.ps1
 ```
+
+To cross-compile `Taskbar Studio ARM64.exe` on x64 Windows, unpack the Windows x86_64 UCRT distribution of [LLVM-MinGW](https://github.com/mstorsjo/llvm-mingw/releases) and pass its bin directory directly.
+
+```powershell
+rustup target add aarch64-pc-windows-gnullvm
+.\build.ps1 -Architecture arm64 -LlvmMingwBin 'C:\llvm-mingw\bin'
+```
+
+Each build checks that the executable and embedded library match the requested architecture. Test the appearance on the target device by unlinking **Taskbar → Transparency** with the chain icon and moving the slider from 0% to 100%.
 
 ## Measure CPU and memory
 

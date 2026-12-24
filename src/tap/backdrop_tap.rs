@@ -3350,25 +3350,8 @@ impl TapEngine {
                 applied_brush_updated = true;
             }
 
-            if !active_enabled {
-                if snap.opacity_overridden {
-                    let _ = ui_put_opacity(ui_element, 1.0);
-                    new_opacity_overridden = false;
-                }
-            } else if !want_custom_fill {
-                // 100% clear (any mode) or Taskbar Fade mode: smoothly scale element Opacity!
-                let wanted_op = if active_trans >= 100 { 0.0 } else { alpha_ratio };
-                let mut cur = 1.0f64;
-                let got = ui_get_opacity(ui_element, &mut cur);
-                if got < 0 || (cur - wanted_op).abs() > 0.002 {
-                    let hr = ui_put_opacity(ui_element, wanted_op);
-                    self.record_apply_hr(hr);
-                    if hr >= 0 { new_opacity_overridden = true; }
-                    else { self.record_hresult(hr); }
-                } else if wanted_op < 0.999 {
-                    new_opacity_overridden = true;
-                }
-            } else if !brush_iface.is_null() {
+            let mut brush_applied = false;
+            if want_custom_fill && !brush_iface.is_null() {
                 // Capture original background brush once before overriding
                 if !snap.fill_overridden && snap.original_fill.is_null() && !dep_obj.is_null() {
                     let dp = get_bg_dp_for_iface(&self.api, snap.brush_iface_kind);
@@ -3408,6 +3391,7 @@ impl TapEngine {
                     && snap.applied_tint == active_tint;
                 if !current_fill.is_null() { com_release(current_fill); }
 
+                brush_applied = brush_still_matches;
                 verified = check_start && brush_still_matches;
                 if !brush_still_matches {
                     let color = WinColor::tint(active_tint, active_trans);
@@ -3425,6 +3409,7 @@ impl TapEngine {
                         let hr = iface_put_bg_brush(snap.brush_iface_kind, brush_iface, brush);
                         self.record_apply_hr(hr);
                         if hr >= 0 {
+                            brush_applied = true;
                             new_fill_overridden = true;
                             new_applied_brush = brush;
                             applied_brush_updated = true;
@@ -3439,19 +3424,26 @@ impl TapEngine {
                             self.record_hresult(hr);
                             com_release(brush);
                         }
-                    } else if snap.kind == TARGET_KIND_FILL {
-                        let _ = ui_put_opacity(ui_element, alpha_ratio);
-                        new_opacity_overridden = true;
                     }
                 }
+            }
 
-                if new_fill_overridden && snap.kind == TARGET_KIND_FILL {
-                    // Switching from native Fade must remove its previous element opacity.
-                    let mut cur = 1.0f64;
-                    if ui_get_opacity(ui_element, &mut cur) < 0 || (cur - 1.0).abs() > 0.002 {
-                        let _ = ui_put_opacity(ui_element, 1.0);
-                    }
-                    new_opacity_overridden = false;
+            // Fade only the taskbar background when the template has no writable
+            // IShape, brush creation/assignment failed, or the slider is fully clear.
+            // Once a brush works again it owns the alpha, so remove any prior fade.
+            if snap.kind == TARGET_KIND_FILL && (active_enabled || snap.opacity_overridden) {
+                let wanted = if active_enabled && !brush_applied { alpha_ratio } else { 1.0 };
+                let mut cur = 1.0;
+                let hr = if ui_get_opacity(ui_element, &mut cur) < 0 || (cur - wanted).abs() > 0.002 {
+                    ui_put_opacity(ui_element, wanted)
+                } else {
+                    S_OK
+                };
+                self.record_apply_hr(hr);
+                if hr >= 0 {
+                    new_opacity_overridden = wanted < 1.0;
+                } else {
+                    self.record_hresult(hr);
                 }
             }
 

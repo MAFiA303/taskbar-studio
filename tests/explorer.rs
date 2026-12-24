@@ -774,6 +774,59 @@ fn apply_to_target_never_holds_engine_lock_during_com_release() {
 }
 
 #[test]
+fn taskbar_transparency_survives_a_missing_fill_brush_and_restores_on_exit() {
+    // Some backgrounds can be faded as UIElements even without an IShape fill.
+    #[repr(C)]
+    struct Element {
+        vtable: *const *const c_void,
+        opacity: f64,
+    }
+    unsafe extern "system" fn query(this: *mut c_void, _: *const GUID, out: *mut *mut c_void) -> i32 {
+        *out = this;
+        S_OK
+    }
+    unsafe extern "system" fn reference(_: *mut c_void) -> u32 { 1 }
+    unsafe extern "system" fn get(this: *mut c_void, out: *mut f64) -> i32 {
+        *out = (*(this as *mut Element)).opacity;
+        S_OK
+    }
+    unsafe extern "system" fn put(this: *mut c_void, value: f64) -> i32 {
+        (*(this as *mut Element)).opacity = value;
+        S_OK
+    }
+    let mut vtable: [*const c_void; 11] = [null(); 11];
+    vtable[0] = query as *const c_void;
+    vtable[1] = reference as *const c_void;
+    vtable[2] = reference as *const c_void;
+    vtable[3] = query as *const c_void;
+    vtable[9] = get as *const c_void;
+    vtable[10] = put as *const c_void;
+    let mut element = Element { vtable: vtable.as_ptr(), opacity: 1.0 };
+    unsafe {
+        let mut engine: TapEngine = zeroed();
+        engine.host_kind = HOST_EXPLORER;
+        engine.targets[0] = TrackedTarget {
+            active: true, handle: 7, kind: TARGET_KIND_FILL,
+            brush_iface_kind: BRUSH_IFACE_NONE,
+            weak_ref: (&mut element as *mut Element).cast(),
+            ..TrackedTarget::empty()
+        };
+        let mut s = BackdropSettings::default_native();
+        s.taskbar_enabled = true;
+        for mode in [MODE_FROSTED, MODE_TINTED, MODE_FADE] {
+            s.taskbar_mode = mode;
+            for (percent, expected) in [(45, 0.55), (100, 0.0), (0, 1.0), (75, 0.25)] {
+                s.taskbar_transparency = percent;
+                engine.apply_to_target_on_ui_thread(7, s);
+                assert_eq!(element.opacity, expected, "solid taskbar at {percent}% in mode {mode}");
+            }
+            engine.apply_to_target_on_ui_thread(7, BackdropSettings::default_native());
+            assert_eq!(element.opacity, 1.0);
+        }
+    }
+}
+
+#[test]
 fn standby_restore_preserves_targets_and_wake_name_formats_pid() {
     let mut buf = [0u16; 64];
     unsafe {

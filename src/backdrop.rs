@@ -25,7 +25,7 @@ use crate::win32::{
     INVALID_HANDLE_VALUE, LPARAM, PROCESSENTRY32W, SECURITY_ATTRIBUTES, TRUSTEE_W,
 };
 
-pub const EMBEDDED_TAP_DLL: &[u8] = include_bytes!("TaskbarBackdropTap.dll");
+pub const EMBEDDED_TAP_DLL: &[u8] = include_bytes!(env!("TASKBAR_TAP_DLL"));
 
 const SHARED_MEMORY_NAME: &str = r"Local\TaskbarStudio.Backdrop.v2";
 const SHARED_EVENT_EXPLORER: &str = r"Local\TaskbarStudio.Backdrop.Event.v2";

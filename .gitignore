@@ -13,8 +13,11 @@ theme-backup.xml
 
 # Compiled binaries (prebuilt Taskbar Studio.exe is published via GitHub Releases)
 Taskbar Studio.exe
+Taskbar Studio ARM64.exe
 src/TaskbarBackdropTap.dll
+src/TaskbarBackdropTap.arm64.dll
 src/libTaskbarBackdropTap.dll.a
+src/libTaskbarBackdropTap.arm64.dll.a
 tests/*.exe
 
 # OS / editor noise

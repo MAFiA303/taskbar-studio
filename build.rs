@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-// Emits a minimal x86_64 COFF object file containing a Windows PE `.rsrc` section with:
+// Emits a minimal COFF object file containing a Windows PE `.rsrc` section with:
 // - RT_ICON (3) entries extracted from src/mafium.ico
 // - RT_GROUP_ICON (14) ID 1 pointing to those icons (Explorer exe icon & LoadIcon(hInst, 1))
 // - RT_MANIFEST (24) ID 1 from src/app.manifest (PerMonitorV2 DPI awareness + asInvoker)
@@ -10,12 +10,20 @@ use std::path::PathBuf;
 fn main() {
     println!("cargo:rerun-if-changed=src/mafium.ico");
     println!("cargo:rerun-if-changed=src/app.manifest");
-    println!("cargo:rerun-if-changed=src/TaskbarBackdropTap.dll");
+    // The resources and the DLL loaded by Explorer must match the target, even
+    // when this build script runs on an x64 development machine.
+    let (machine, addr32nb, tap) = match env::var("CARGO_CFG_TARGET_ARCH").unwrap().as_str() {
+        "x86_64" => (0x8664, 3, "TaskbarBackdropTap.dll"),
+        "aarch64" => (0xAA64, 2, "TaskbarBackdropTap.arm64.dll"),
+        arch => panic!("Unsupported Windows architecture: {arch}"),
+    };
+    println!("cargo:rerun-if-changed=src/{tap}");
+    println!("cargo:rustc-env=TASKBAR_TAP_DLL={tap}");
 
     let ico = fs::read("src/mafium.ico").expect("src/mafium.ico missing");
     let manifest = fs::read("src/app.manifest").expect("src/app.manifest missing");
 
-    let rsrc = build_rsrc_coff(&ico, &manifest);
+    let rsrc = build_rsrc_coff(&ico, &manifest, machine, addr32nb);
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let obj_path = out_dir.join("app_rsrc.o");
     fs::write(&obj_path, rsrc).expect("failed to write app_rsrc.o");
@@ -26,7 +34,7 @@ fn push_u16(v: &mut Vec<u8>, x: u16) { v.extend_from_slice(&x.to_le_bytes()); }
 fn push_u32(v: &mut Vec<u8>, x: u32) { v.extend_from_slice(&x.to_le_bytes()); }
 fn align4(v: &mut Vec<u8>) { while v.len() % 4 != 0 { v.push(0); } }
 
-fn build_rsrc_coff(ico: &[u8], manifest: &[u8]) -> Vec<u8> {
+fn build_rsrc_coff(ico: &[u8], manifest: &[u8], machine: u16, addr32nb: u16) -> Vec<u8> {
     // Parse ICO directory
     assert!(ico.len() >= 6 && u16::from_le_bytes([ico[2], ico[3]]) == 1, "invalid ico");
     let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
@@ -120,11 +128,11 @@ fn build_rsrc_coff(ico: &[u8], manifest: &[u8]) -> Vec<u8> {
     }
     align4(&mut sec);
 
-    // Wrap into an x86_64 COFF object file:
+    // Wrap into a COFF object file:
     // - COFF header (20 bytes)
     // - 1 section header `.rsrc` (40 bytes)
     // - Section raw data
-    // - Relocations (10 bytes each, type IMAGE_REL_AMD64_ADDR32NB = 3, symbol 0 = `.rsrc`)
+    // - Relocations (10 bytes each, type ADDR32NB, symbol 0 = `.rsrc`)
     // - Symbol table (1 symbol `.rsrc`, 18 bytes) + string table (4 bytes)
     let sec_data_off = 20 + 40;
     let reloc_off = sec_data_off + sec.len();
@@ -132,7 +140,7 @@ fn build_rsrc_coff(ico: &[u8], manifest: &[u8]) -> Vec<u8> {
 
     let mut coff: Vec<u8> = Vec::with_capacity(sym_off + 22);
     // IMAGE_FILE_HEADER
-    push_u16(&mut coff, 0x8664); // IMAGE_FILE_MACHINE_AMD64
+    push_u16(&mut coff, machine);
     push_u16(&mut coff, 1);      // NumberOfSections
     push_u32(&mut coff, 0);      // TimeDateStamp
     push_u32(&mut coff, sym_off as u32);
@@ -155,11 +163,11 @@ fn build_rsrc_coff(ico: &[u8], manifest: &[u8]) -> Vec<u8> {
     // Section raw data
     coff.extend_from_slice(&sec);
 
-    // Relocations: IMAGE_REL_AMD64_ADDR32NB (3) referencing symbol 0 (`.rsrc`)
+    // Relocations referencing symbol 0 (`.rsrc`)
     for rva_off in reloc_offsets {
         push_u32(&mut coff, rva_off);
         push_u32(&mut coff, 0); // SymbolTableIndex = 0
-        push_u16(&mut coff, 3); // IMAGE_REL_AMD64_ADDR32NB
+        push_u16(&mut coff, addr32nb);
     }
 
     // Symbol table: 1 static section symbol `.rsrc`
